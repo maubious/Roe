@@ -1,0 +1,8 @@
+build/
+logs/
+*.o
+*.ckpt
+*.jsonl
+*.tmp
+roe
+resources/boxoban/*.bin
