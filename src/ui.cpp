@@ -22,12 +22,15 @@ static volatile sig_atomic_t g_sigint = 0;
 static struct sigaction g_prev_winch = {};
 static struct sigaction g_prev_int = {};
 
+static void write_str(const char* s) {
+    ssize_t r = write(STDOUT_FILENO, s, strlen(s));
+    (void)r;
+}
+
 static void on_winch(int) { g_resized = 1; }
 static void on_sigint(int) {
     if (g_sigint) {
-        const char* seq = "\033[?25h\033[?1049l";
-        ssize_t r = write(STDOUT_FILENO, seq, 14);
-        (void)r;
+        write_str("\033[?25h\033[?1049l");
         _exit(130);
     }
     g_sigint = 1;
@@ -116,6 +119,14 @@ struct LineBuf {
         add(color, rst, b, len);
     }
 
+    void add_rep(const char* color, const char* rst, const char* ch, int count) {
+        if (count <= 0) return;
+        if (color && *color) buf += color;
+        for (int i = 0; i < count; i++) buf += ch;
+        if (color && *color) buf += rst;
+        vis += count;
+    }
+
     void pad(int target) {
         if (vis < target) {
             buf.append((size_t)(target - vis), ' ');
@@ -131,6 +142,10 @@ static void put(std::string& s, const char* fmt, ...) {
     vsnprintf(b, sizeof(b), fmt, ap);
     va_end(ap);
     s += b;
+}
+
+static void append_rep(std::string& s, const char* ch, int n) {
+    for (int i = 0; i < n; i++) s += ch;
 }
 
 static void box_line(std::string& s, const TuiTheme& th, int inner, const LineBuf& line) {
@@ -150,12 +165,8 @@ static int utf8_vis(const char* s) {
 static void box_rule(std::string& s, const TuiTheme& th, int inner, const char* title) {
     int tlen = title ? utf8_vis(title) : 0;
     put(s, "%s├─", th.brd);
-    if (tlen > 0) {
-        put(s, " %s%s%s ", th.dim, title, th.brd);
-        for (int i = 0; i < std::max(0, inner - tlen - 3); i++) s += "─";
-    } else {
-        for (int i = 0; i < std::max(0, inner - 1); i++) s += "─";
-    }
+    if (tlen > 0) put(s, " %s%s%s ", th.dim, title, th.brd);
+    append_rep(s, "─", std::max(0, tlen > 0 ? inner - tlen - 3 : inner - 1));
     put(s, "┤%s\033[K\n", th.rst);
 }
 
@@ -165,54 +176,37 @@ static std::vector<LineBuf> draw_braille_chart(const std::string& title, const s
     std::vector<LineBuf> out;
     out.reserve((size_t)rows + 3);
 
-    {
-        LineBuf hdr;
-        hdr.add(th.bld, th.rst, title.c_str(), utf8_vis(title.c_str()));
-        int svis = utf8_vis(summary.c_str());
-        int gap = width - hdr.vis - svis;
-        if (gap >= 2) {
-            hdr.pad(width - svis);
-            hdr.add(th.dim, th.rst, summary.c_str(), svis);
-        }
-        hdr.pad(width);
-        out.push_back(std::move(hdr));
+    LineBuf hdr;
+    hdr.add(th.bld, th.rst, title.c_str(), utf8_vis(title.c_str()));
+    int svis = utf8_vis(summary.c_str());
+    if (width - hdr.vis - svis >= 2) {
+        hdr.pad(width - svis);
+        hdr.add(th.dim, th.rst, summary.c_str(), svis);
     }
+    hdr.pad(width);
+    out.push_back(std::move(hdr));
 
-    const int gutter = 8;  // "%6s ┤"
-    const int pw = std::max(8, width - gutter);
-    const int px_w = pw * 2;
-    const int px_h = rows * 4;
-
+    const int gutter = 8, pw = std::max(8, width - gutter), px_w = pw * 2, px_h = rows * 4;
     double lo = INFINITY, hi = -INFINITY;
     int finite_n = 0;
-    for (double v : vals) {
-        if (isfinite(v)) {
-            lo = fmin(lo, v);
-            hi = fmax(hi, v);
-            finite_n++;
-        }
-    }
+    for (double v : vals)
+        if (isfinite(v)) lo = fmin(lo, v), hi = fmax(hi, v), finite_n++;
 
     std::vector<uint8_t> cells((size_t)rows * pw, 0);
     static const uint8_t BIT[4][2] = {{0x01, 0x08}, {0x02, 0x10}, {0x04, 0x20}, {0x40, 0x80}};
     auto set_px = [&](int x, int y) {
-        if (x < 0 || x >= px_w || y < 0 || y >= px_h) return;
-        cells[(size_t)(y / 4) * pw + (x / 2)] |= BIT[y % 4][x % 2];
+        if (x >= 0 && x < px_w && y >= 0 && y < px_h) cells[(size_t)(y / 4) * pw + (x / 2)] |= BIT[y % 4][x % 2];
     };
 
     double t_max = times.empty() ? 0.0 : fmax(times.back(), 1e-9);
     if (finite_n > 0) {
         if (hi - lo < 1e-9) {
             double pad = fabs(hi) > 1e-6 ? fabs(hi) * 0.1 : 0.5;
-            lo -= pad;
-            hi += pad;
+            lo -= pad, hi += pad;
         }
         int prev_x = -1, prev_y = -1;
         for (size_t i = 0; i < vals.size(); i++) {
-            if (!isfinite(vals[i])) {
-                prev_x = -1;
-                continue;
-            }
+            if (!isfinite(vals[i])) { prev_x = -1; continue; }
             int x = vals.size() == 1 ? px_w / 2 : (int)lround((times[i] / t_max) * (px_w - 1));
             x = std::min(std::max(x, 0), px_w - 1);
             double norm = (vals[i] - lo) / (hi - lo);
@@ -230,8 +224,7 @@ static std::vector<LineBuf> draw_braille_chart(const std::string& title, const s
             } else {
                 set_px(x, y);
             }
-            prev_x = x;
-            prev_y = y;
+            prev_x = x, prev_y = y;
         }
     }
 
@@ -240,7 +233,7 @@ static std::vector<LineBuf> draw_braille_chart(const std::string& title, const s
         if (finite_n > 0 && (r == 0 || r == rows - 1 || (rows >= 4 && r == rows / 2))) {
             double frac = rows > 1 ? 1.0 - (double)r / (rows - 1) : 0.5;
             std::string lbl = fmt_val(lo + frac * (hi - lo));
-            if ((int)lbl.size() > 6) lbl = lbl.substr(0, 6);
+            if ((int)lbl.size() > 6) lbl.resize(6);
             ln.addf(th.dim, th.rst, "%6s ", lbl.c_str());
         } else {
             ln.add("", th.rst, "       ", 7);
@@ -249,8 +242,7 @@ static std::vector<LineBuf> draw_braille_chart(const std::string& title, const s
         if (finite_n == 0 && r == rows / 2) {
             const char* msg = "waiting for data...";
             int mlen = (int)strlen(msg);
-            int pad_l = std::max(0, (pw - mlen) / 2);
-            ln.pad(gutter + pad_l);
+            ln.pad(gutter + std::max(0, (pw - mlen) / 2));
             ln.add(th.dim, th.rst, msg, std::min(mlen, pw));
         } else {
             std::string bstr;
@@ -267,36 +259,29 @@ static std::vector<LineBuf> draw_braille_chart(const std::string& title, const s
         out.push_back(std::move(ln));
     }
 
-    {
-        LineBuf ax;
-        ax.add("", th.rst, "       ", 7);
-        std::string bar = "└";
-        for (int i = 0; i < pw; i++) bar += "─";
-        ax.add(th.brd, th.rst, bar.c_str(), 1 + pw);
-        ax.pad(width);
-        out.push_back(std::move(ax));
-    }
+    LineBuf ax;
+    ax.add("", th.rst, "       ", 7);
+    std::string bar = "└";
+    append_rep(bar, "─", pw);
+    ax.add(th.brd, th.rst, bar.c_str(), 1 + pw);
+    ax.pad(width);
+    out.push_back(std::move(ax));
 
-    {
-        LineBuf xl;
-        xl.add("", th.rst, "        ", 8);
-        std::string t0 = "0s";
-        std::string t1 = fmt_dur(t_max * 0.5);
-        std::string t2 = fmt_dur(t_max);
-        xl.add(th.dim, th.rst, t0.c_str());
-        if (pw >= (int)(t0.size() + t1.size() + t2.size() + 6)) {
-            int mid_pos = 8 + (pw - (int)t1.size()) / 2;
-            xl.pad(mid_pos);
-            xl.add(th.dim, th.rst, t1.c_str());
-        }
-        int end_pos = 8 + pw - (int)t2.size();
-        if (end_pos > xl.vis) {
-            xl.pad(end_pos);
-            xl.add(th.dim, th.rst, t2.c_str());
-        }
-        xl.pad(width);
-        out.push_back(std::move(xl));
+    LineBuf xl;
+    xl.add("", th.rst, "        ", 8);
+    std::string t0 = "0s", t1 = fmt_dur(t_max * 0.5), t2 = fmt_dur(t_max);
+    xl.add(th.dim, th.rst, t0.c_str());
+    if (pw >= (int)(t0.size() + t1.size() + t2.size() + 6)) {
+        xl.pad(8 + (pw - (int)t1.size()) / 2);
+        xl.add(th.dim, th.rst, t1.c_str());
     }
+    int end_pos = 8 + pw - (int)t2.size();
+    if (end_pos > xl.vis) {
+        xl.pad(end_pos);
+        xl.add(th.dim, th.rst, t2.c_str());
+    }
+    xl.pad(width);
+    out.push_back(std::move(xl));
     return out;
 }
 
@@ -356,42 +341,49 @@ static void* tui_thread_main(void* arg) {
     return NULL;
 }
 
+static void set_sig(int sig, void (*fn)(int), struct sigaction* prev) {
+    struct sigaction sa = {};
+    sa.sa_handler = fn;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, prev);
+}
+
+static void aggregate_win(const std::deque<Tui::IterSample>& win, long steps, double train, EpisodeLog* agg,
+                          EpisodeLog ragg[4], double* greedy, double* inst_sps, double* win_dt) {
+    for (const auto& s : win) {
+        episode_log_add(agg, &s.el, 1);
+        for (int q = 0; q < 4; q++) episode_log_add(&ragg[q], &s.rung[q], 1);
+    }
+    *greedy = NAN;
+    for (int q = 3; q >= 0; q--)
+        if (ragg[q].n > 0) { *greedy = episode_log_score(&ragg[q]); break; }
+    bool span = win.size() >= 2 && win.back().train > win.front().train + 1e-6;
+    *win_dt = span ? win.back().train - win.front().train : fmax(train, 1e-9);
+    *inst_sps = span ? (double)(win.back().steps - win.front().steps) / *win_dt : (double)steps / fmax(train, 1e-9);
+}
+
 void Tui::start(const TuiMeta& m) {
     assert(!active);
     meta = m;
     latest_losses.assign(meta.log_names.size(), NAN);
-    primary_idx = 0;
-    loss_idx = 0;
+    primary_idx = 0, loss_idx = 0;
     if (!meta.default_metric.empty() && meta.default_metric != "score" && meta.default_metric != "eval_score") {
-        for (size_t i = 0; i < meta.stat_names.size(); i++) {
-            if (meta.stat_names[i] == meta.default_metric) {
-                primary_idx = 4 + (int)i;
-                break;
-            }
-        }
+        for (size_t i = 0; i < meta.stat_names.size(); i++)
+            if (meta.stat_names[i] == meta.default_metric) { primary_idx = 4 + (int)i; break; }
     }
 
-    g_resized = 0;
-    g_sigint = 0;
-    struct sigaction sa_w = {}, sa_i = {};
-    sa_w.sa_handler = on_winch;
-    sigemptyset(&sa_w.sa_mask);
-    sigaction(SIGWINCH, &sa_w, &g_prev_winch);
-    sa_i.sa_handler = on_sigint;
-    sigemptyset(&sa_i.sa_mask);
-    sigaction(SIGINT, &sa_i, &g_prev_int);
+    g_resized = 0, g_sigint = 0;
+    set_sig(SIGWINCH, on_winch, &g_prev_winch);
+    set_sig(SIGINT, on_sigint, &g_prev_int);
 
     if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &orig_term) == 0) {
         struct termios raw = orig_term;
         raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
-        raw.c_cc[VMIN] = 0;
-        raw.c_cc[VTIME] = 0;
+        raw.c_cc[VMIN] = 0, raw.c_cc[VTIME] = 0;
         if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) raw_term = true;
     }
 
-    const char* enter = "\033[?1049h\033[?25l";
-    ssize_t r = write(STDOUT_FILENO, enter, strlen(enter));
-    (void)r;
+    write_str("\033[?1049h\033[?25l");
     active = true;
     quit.store(false, std::memory_order_relaxed);
     stop_flag.store(false, std::memory_order_relaxed);
@@ -412,9 +404,7 @@ void Tui::stop() {
     }
     sigaction(SIGWINCH, &g_prev_winch, NULL);
     sigaction(SIGINT, &g_prev_int, NULL);
-    const char* leave = "\033[?25h\033[?1049l";
-    ssize_t r = write(STDOUT_FILENO, leave, strlen(leave));
-    (void)r;
+    write_str("\033[?25h\033[?1049l");
 }
 
 bool Tui::stop_requested() const { return stop_flag.load(std::memory_order_relaxed) || g_sigint != 0; }
@@ -423,80 +413,40 @@ void Tui::push_iter(int cur_it, long cur_steps, double cur_train, double cur_wal
                     double cur_envwait, double cur_infer, double cur_learnwait, double cur_solved,
                     const EpisodeLog& el, const EpisodeLog rung_delta[4]) {
     std::lock_guard<std::mutex> lk(mu);
-    it = cur_it;
-    steps = cur_steps;
-    train = cur_train;
-    wall = cur_wall;
-    progress = cur_progress;
-    lr = cur_lr;
-    envwait = cur_envwait;
-    infer = cur_infer;
-    learnwait = cur_learnwait;
-    solved = cur_solved;
+    it = cur_it, steps = cur_steps, train = cur_train, wall = cur_wall, progress = cur_progress;
+    lr = cur_lr, envwait = cur_envwait, infer = cur_infer, learnwait = cur_learnwait, solved = cur_solved;
 
-    IterSample smp = {cur_train, cur_steps, el, {rung_delta[0], rung_delta[1], rung_delta[2], rung_delta[3]}};
-    win.push_back(smp);
+    win.push_back({cur_train, cur_steps, el, {rung_delta[0], rung_delta[1], rung_delta[2], rung_delta[3]}});
     while (win.size() > 1 && cur_train - win.front().train > 3.0) win.pop_front();
+    if (cur_train - last_hist_t < 0.5 && !hist.empty()) return;
 
-    if (cur_train - last_hist_t >= 0.5 || hist.empty()) {
-        EpisodeLog agg = {};
-        EpisodeLog ragg[4] = {};
-        for (const auto& s : win) {
-            episode_log_add(&agg, &s.el, 1);
-            for (int q = 0; q < 4; q++) episode_log_add(&ragg[q], &s.rung[q], 1);
-        }
-        double greedy = NAN;
-        for (int q = 3; q >= 0; q--) {
-            if (ragg[q].n > 0) {
-                greedy = episode_log_score(&ragg[q]);
-                break;
-            }
-        }
-        double inst_sps = cur_steps / fmax(cur_train, 1e-9);
-        if (win.size() >= 2 && cur_train > win.front().train + 1e-6)
-            inst_sps = (double)(cur_steps - win.front().steps) / (cur_train - win.front().train);
+    EpisodeLog agg = {}, ragg[4] = {};
+    double greedy = NAN, inst_sps = 0, win_dt = 0;
+    aggregate_win(win, cur_steps, cur_train, &agg, ragg, &greedy, &inst_sps, &win_dt);
 
-        HistPoint hp;
-        hp.t = cur_train;
-        hp.score = episode_log_score(&agg);
-        hp.greedy = greedy;
-        hp.ret = agg.n > 0 ? agg.episode_return / agg.n : NAN;
-        hp.len = agg.n > 0 ? agg.episode_length / agg.n : NAN;
-        hp.sps = inst_sps;
-        hp.env.resize(meta.stat_names.size(), NAN);
-        if (agg.n > 0) {
-            for (size_t i = 0; i < meta.stat_names.size(); i++) hp.env[i] = agg.stat[i] / agg.n;
-        }
-        hp.loss = latest_losses;
-        hist.push_back(std::move(hp));
-        last_hist_t = cur_train;
+    HistPoint hp{cur_train, episode_log_score(&agg), greedy, agg.n > 0 ? agg.episode_return / agg.n : NAN,
+                 agg.n > 0 ? agg.episode_length / agg.n : NAN, inst_sps,
+                 std::vector<double>(meta.stat_names.size(), NAN), latest_losses};
+    if (agg.n > 0)
+        for (size_t i = 0; i < meta.stat_names.size(); i++) hp.env[i] = agg.stat[i] / agg.n;
+    hist.push_back(std::move(hp));
+    last_hist_t = cur_train;
 
-        if (hist.size() >= 512) {
-            std::vector<HistPoint> comp;
-            comp.reserve(256);
-            auto avg2 = [](double a, double b) {
-                if (isfinite(a) && isfinite(b)) return 0.5 * (a + b);
-                return isfinite(a) ? a : b;
-            };
-            for (size_t i = 0; i + 1 < hist.size(); i += 2) {
-                const auto& a = hist[i];
-                const auto& b = hist[i + 1];
-                HistPoint c;
-                c.t = 0.5 * (a.t + b.t);
-                c.score = avg2(a.score, b.score);
-                c.greedy = avg2(a.greedy, b.greedy);
-                c.ret = avg2(a.ret, b.ret);
-                c.len = avg2(a.len, b.len);
-                c.sps = avg2(a.sps, b.sps);
-                c.env.resize(a.env.size());
-                for (size_t k = 0; k < a.env.size(); k++) c.env[k] = avg2(a.env[k], b.env[k]);
-                c.loss.resize(a.loss.size());
-                for (size_t k = 0; k < a.loss.size(); k++) c.loss[k] = avg2(a.loss[k], b.loss[k]);
-                comp.push_back(std::move(c));
-            }
-            hist = std::move(comp);
-        }
+    if (hist.size() < 512) return;
+    std::vector<HistPoint> comp;
+    comp.reserve(256);
+    auto avg2 = [](double a, double b) { return isfinite(a) && isfinite(b) ? 0.5 * (a + b) : (isfinite(a) ? a : b); };
+    auto avg_vec = [&](const std::vector<double>& a, const std::vector<double>& b) {
+        std::vector<double> out(a.size());
+        for (size_t k = 0; k < a.size(); k++) out[k] = avg2(a[k], b[k]);
+        return out;
+    };
+    for (size_t i = 0; i + 1 < hist.size(); i += 2) {
+        const auto &a = hist[i], &b = hist[i + 1];
+        comp.push_back({0.5 * (a.t + b.t), avg2(a.score, b.score), avg2(a.greedy, b.greedy), avg2(a.ret, b.ret),
+                        avg2(a.len, b.len), avg2(a.sps, b.sps), avg_vec(a.env, b.env), avg_vec(a.loss, b.loss)});
     }
+    hist = std::move(comp);
 }
 
 void Tui::push_losses(const std::vector<double>& vals) {
@@ -526,91 +476,302 @@ void Tui::note(const char* fmt, ...) {
     status_note = b;
 }
 
+static double pick_hist_val(const Tui::HistPoint& h, int prim) {
+    if (prim == 0) return h.score;
+    if (prim == 1) return h.greedy;
+    if (prim == 2) return h.ret;
+    if (prim == 3) return h.len;
+    return h.env[(size_t)(prim - 4)];
+}
+
+struct Tui::Frame {
+    struct MetricItem { std::string name; double val; };
+    struct MetricGroup { std::string label; std::vector<MetricItem> items; };
+
+    int inner = 0, content_w = 0, term_rows = 36, chart_h = 3;
+    bool wide = false, eval_mode = false;
+    TuiTheme th{};
+    const char *bar_c = "", *eval_c = "", *chart_c = "", *loss_c = "";
+
+    int snap_it = 0, snap_prim = 0, snap_loss = 0, edone = 0, etot = 0;
+    long snap_steps = 0;
+    double snap_train = 0, snap_wall = 0, snap_prog = 0, snap_lr = NAN;
+    double snap_envw = 0, snap_inf = 0, snap_lwait = 0, snap_solved = -1;
+    double inst_sps = 0, avg_sps = 0, eps_rate = 0;
+    double cur_ret = NAN, cur_len = NAN, cur_greedy = NAN;
+    double prim_now = NAN, prim_best = -INFINITY, loss_now = NAN, loss_min = INFINITY;
+    EpisodeLog ragg[4] = {};
+    std::vector<double> snap_losses, ts, pvals, lvals;
+    std::string snap_note, prim_name, loss_name;
+    std::vector<MetricGroup> mgroups;
+    int m_ncols = 1, cell_w = 16, key_w = 6;
+};
+
+void Tui::render_header(std::string& s, const Frame& f) const {
+    const TuiTheme& th = f.th;
+    char title_meta[128], right_hdr[80];
+    snprintf(title_meta, sizeof(title_meta), "%s %s · %d×%d/M%d", meta.trunk.c_str(), si((double)meta.params).c_str(),
+             meta.N, meta.T, meta.M);
+    double pct = f.eval_mode ? (f.etot > 0 ? (double)f.edone / f.etot : 1.0) : f.snap_prog;
+    if (f.eval_mode) snprintf(right_hdr, sizeof(right_hdr), "EVAL %d/%d", f.edone, f.etot);
+    else snprintf(right_hdr, sizeof(right_hdr), "%5.1f%%  it %d/%d", 100.0 * pct, f.snap_it, meta.iters);
+
+    int env_len = utf8_vis(meta.env_name.c_str()), meta_vis = utf8_vis(title_meta), rh_len = (int)strlen(right_hdr);
+    bool show_meta = f.inner - env_len - meta_vis - rh_len - 22 >= 0;
+    int left_vis = env_len + (show_meta ? 3 + meta_vis : 0);
+    int bar_w = std::max(8, std::min(22, f.inner - left_vis - rh_len - 10));
+    int full = (int)lround(fmin(fmax(pct, 0.0), 1.0) * bar_w);
+    int mid_dash = std::max(1, f.inner - left_vis - bar_w - rh_len - 7);
+
+    put(s, "%s╭─ %s%s%s", th.brd, th.cyn, meta.env_name.c_str(), th.rst);
+    if (show_meta) put(s, " %s· %s%s", th.dim, title_meta, th.rst);
+    put(s, "%s ", th.brd);
+    append_rep(s, "─", mid_dash);
+    put(s, " %s", f.eval_mode || pct >= 0.999 ? f.eval_c : f.bar_c);
+    append_rep(s, "━", full);
+    put(s, "%s", th.brd);
+    append_rep(s, "─", bar_w - full);
+    put(s, " %s%s%s ─╮%s\033[K\n", f.eval_mode ? th.grn : th.bld, right_hdr, th.brd, th.rst);
+}
+
+void Tui::render_charts(std::string& s, const Frame& f) const {
+    char psum[96];
+    std::string p_best = isfinite(f.prim_best) ? fmt_val(f.prim_best) : "-";
+    if (f.snap_prim == 0 && isfinite(f.cur_greedy))
+        snprintf(psum, sizeof(psum), "now %s · grd %s · best %s", fmt_val(f.prim_now).c_str(),
+                 fmt_val(f.cur_greedy).c_str(), p_best.c_str());
+    else
+        snprintf(psum, sizeof(psum), "now %s · best %s", fmt_val(f.prim_now).c_str(), p_best.c_str());
+
+    if (!f.wide) {
+        for (const auto& ln : draw_braille_chart(f.prim_name, psum, f.ts, f.pvals, f.content_w, f.chart_h, f.chart_c, f.th))
+            box_line(s, f.th, f.inner, ln);
+        return;
+    }
+    int cw = (f.content_w - 3) / 2, rw = f.content_w - 3 - cw;
+    char lsum[96];
+    if (f.snap_loss < (int)meta.log_names.size())
+        snprintf(lsum, sizeof(lsum), "now %s · min %s", fmt_val(f.loss_now).c_str(),
+                 isfinite(f.loss_min) ? fmt_val(f.loss_min).c_str() : "-");
+    else
+        snprintf(lsum, sizeof(lsum), "now %s/s · avg %s/s", si(f.inst_sps).c_str(), si(f.avg_sps).c_str());
+
+    auto left_c = draw_braille_chart(f.prim_name, psum, f.ts, f.pvals, cw, f.chart_h, f.chart_c, f.th);
+    auto right_c = draw_braille_chart(f.loss_name, lsum, f.ts, f.lvals, rw, f.chart_h, f.loss_c, f.th);
+    for (size_t i = 0; i < left_c.size(); i++) {
+        LineBuf row = left_c[i];
+        row.add("", f.th.rst, "   ", 3);
+        row.buf += right_c[i].buf;
+        row.vis += right_c[i].vis;
+        box_line(s, f.th, f.inner, row);
+    }
+}
+
+void Tui::render_losses(std::string& s, const Frame& f) const {
+    const TuiTheme& th = f.th;
+    int split_lw = f.wide ? (f.inner - 5) / 2 : f.content_w;
+    int split_rw = f.wide ? (f.inner - 5) - split_lw : f.content_w;
+    std::vector<LineBuf> rt_lines(5), lrn_lines;
+
+    double eta = f.snap_prog > 1e-4 ? f.snap_train * (1.0 - f.snap_prog) / f.snap_prog : NAN;
+    rt_lines[0].add(th.dim, th.rst, "time  ");
+    rt_lines[0].addf(th.bld, th.rst, "%-7s", fmt_dur(f.snap_wall).c_str());
+    rt_lines[0].add(th.dim, th.rst, " eta ");
+    rt_lines[0].addf("", th.rst, "%-7s", fmt_dur(eta).c_str());
+    if (f.snap_solved >= 0 && rt_lines[0].vis + 14 <= split_lw) {
+        rt_lines[0].add(th.grn, th.rst, " solved ");
+        rt_lines[0].add(th.grn, th.rst, fmt_dur(f.snap_solved).c_str());
+    }
+
+    rt_lines[1].add(th.dim, th.rst, "steps ");
+    rt_lines[1].add("", th.rst, (si((double)f.snap_steps) + "/" + si((double)meta.total_steps)).c_str());
+    rt_lines[1].pad(std::min(split_lw - 14, 21));
+    rt_lines[1].add(th.dim, th.rst, " sps ");
+    rt_lines[1].addf(th.cyn, th.rst, "%s/s", si(f.inst_sps).c_str());
+
+    rt_lines[2].add(th.dim, th.rst, "ep/s  ");
+    rt_lines[2].addf("", th.rst, "%-7s", si(f.eps_rate).c_str());
+    rt_lines[2].add(th.dim, th.rst, " ret ");
+    rt_lines[2].addf("", th.rst, "%-7s", fmt_val(f.cur_ret).c_str());
+    rt_lines[2].add(th.dim, th.rst, " len ");
+    rt_lines[2].addf("", th.rst, "%s", isfinite(f.cur_len) ? fmt_val(f.cur_len).c_str() : "-");
+
+    double t_tot = fmax(f.snap_train, 1e-9);
+    double f_env = fmin(fmax(f.snap_envw / t_tot, 0.0), 1.0);
+    double f_inf = fmin(fmax(f.snap_inf / t_tot, 0.0), 1.0 - f_env);
+    double f_lrn = fmin(fmax(f.snap_lwait / t_tot, 0.0), 1.0 - f_env - f_inf);
+    int pbar = std::min(28, std::max(10, split_lw - 10));
+    int w_env = (int)lround(f_env * pbar), w_inf = (int)lround(f_inf * pbar);
+    int w_lrn = std::min((int)lround(f_lrn * pbar), std::max(0, pbar - w_env - w_inf));
+    int w_oth = std::max(0, pbar - w_env - w_inf - w_lrn);
+
+    rt_lines[3].add(th.dim, th.rst, "pipe  ");
+    rt_lines[3].add(th.brd, th.rst, "[");
+    rt_lines[3].add_rep(th.cyn, th.rst, "█", w_env);
+    rt_lines[3].add_rep(th.ylw, th.rst, "▓", w_inf);
+    rt_lines[3].add_rep(th.mag, th.rst, "▒", w_lrn);
+    rt_lines[3].add_rep(th.dim, th.rst, "░", w_oth);
+    rt_lines[3].add(th.brd, th.rst, "]");
+
+    rt_lines[4].add("", th.rst, "      ", 6);
+    rt_lines[4].addf(th.cyn, th.rst, "env %.0f%%", 100.0 * f_env);
+    rt_lines[4].addf(th.ylw, th.rst, "  inf %.0f%%", 100.0 * f_inf);
+    rt_lines[4].addf(th.mag, th.rst, "  lrn %.0f%%", 100.0 * f_lrn);
+
+    LineBuf r0;
+    for (size_t i = 0; i < meta.log_names.size(); i++) {
+        std::string v = fmt_val(f.snap_losses[i]);
+        if (r0.vis + (i ? 2 : 0) + (int)meta.log_names[i].size() + 1 + (int)v.size() > split_rw - 10) break;
+        if (i) r0.add("", th.rst, "  ");
+        r0.add(th.dim, th.rst, meta.log_names[i].c_str());
+        r0.addf("", th.rst, " %s", v.c_str());
+    }
+    if (isfinite(f.snap_lr)) {
+        std::string lrs = fmt_val(f.snap_lr);
+        if (r0.vis + 5 + (int)lrs.size() <= split_rw) {
+            r0.add(th.dim, th.rst, "  lr ");
+            r0.add("", th.rst, lrs.c_str());
+        }
+    }
+    lrn_lines.push_back(std::move(r0));
+
+    auto e_at = [&](long row) {
+        return meta.eps_ratio < 1.0 && meta.N > 1 ? meta.eps_max * pow(meta.eps_ratio, (double)row / (meta.N - 1))
+                                                  : meta.eps_max;
+    };
+    for (int q = 0; q < 4; q++) {
+        LineBuf rq;
+        std::string erng = fmt_val(e_at((long)q * meta.N / 4)) + ".." + fmt_val(e_at((long)(q + 1) * meta.N / 4 - 1));
+        rq.add(th.dim, th.rst, "ε ", 2);
+        rq.addf(q == 3 ? th.grn : th.dim, th.rst, "%-14s", erng.c_str());
+        double sc = f.ragg[q].n > 0 ? episode_log_score(&f.ragg[q]) : NAN;
+        double ln = f.ragg[q].n > 0 ? f.ragg[q].episode_length / f.ragg[q].n : NAN;
+        rq.add(th.dim, th.rst, " score ");
+        rq.addf(q == 3 ? th.grn : "", th.rst, "%-6s", fmt_val(sc).c_str());
+        if (rq.vis + 11 <= split_rw) {
+            rq.add(th.dim, th.rst, " len ");
+            rq.addf(q == 3 ? th.grn : "", th.rst, "%-5s", fmt_val(ln).c_str());
+        }
+        if (q == 3 && rq.vis + 2 <= split_rw) rq.add(th.grn, th.rst, " ◀", 2);
+        lrn_lines.push_back(std::move(rq));
+    }
+
+    if (f.wide) {
+        put(s, "%s├─ %sruntime%s ", th.brd, th.dim, th.brd);
+        append_rep(s, "─", std::max(0, split_lw - 8));
+        put(s, "┬─ %slearner & ε-ladder%s ", th.dim, th.brd);
+        append_rep(s, "─", std::max(0, split_rw - 19));
+        put(s, "┤%s\033[K\n", th.rst);
+        for (size_t i = 0; i < 5; i++) {
+            put(s, "%s│%s %s", th.brd, th.rst, rt_lines[i].buf.c_str());
+            s.append((size_t)std::max(0, split_lw - rt_lines[i].vis), ' ');
+            put(s, " %s│%s %s", th.brd, th.rst, lrn_lines[i].buf.c_str());
+            s.append((size_t)std::max(0, split_rw - lrn_lines[i].vis), ' ');
+            put(s, " %s│%s\033[K\n", th.brd, th.rst);
+        }
+    } else {
+        box_rule(s, th, f.inner, "runtime");
+        for (const auto& ln : rt_lines) box_line(s, th, f.inner, ln);
+        box_rule(s, th, f.inner, "learner & ε-ladder");
+        for (const auto& ln : lrn_lines) box_line(s, th, f.inner, ln);
+    }
+
+    if (f.mgroups.empty()) return;
+    if (f.wide) {
+        put(s, "%s├─ %smetrics%s ", th.brd, th.dim, th.brd);
+        append_rep(s, "─", std::max(0, split_lw - 8));
+        s += "┴";
+        append_rep(s, "─", std::max(0, split_rw + 2));
+        put(s, "┤%s\033[K\n", th.rst);
+    } else {
+        box_rule(s, th, f.inner, "metrics");
+    }
+    int emitted = 0, max_m_rows = std::max(2, f.term_rows - (1 + f.chart_h + 3 + (f.wide ? 6 : 12) + 2));
+    const int val_w = 7;
+    for (const auto& g : f.mgroups) {
+        for (size_t idx = 0; idx < g.items.size() && emitted < max_m_rows; idx += (size_t)f.m_ncols, emitted++) {
+            LineBuf row;
+            if (idx == 0) row.addf(th.cyn, th.rst, "%-6.6s ", g.label.c_str());
+            else row.add("", th.rst, "       ", 7);
+            for (int c = 0; c < f.m_ncols; c++) {
+                if (c > 0) row.add(th.brd, th.rst, " │ ", 3);
+                size_t j = idx + (size_t)c;
+                if (j < g.items.size()) {
+                    const auto& itm = g.items[j];
+                    std::string nm = itm.name.substr(0, (size_t)f.key_w);
+                    std::string vs = fmt_val(itm.val);
+                    if ((int)vs.size() > val_w) vs.resize((size_t)val_w);
+                    row.addf(th.dim, th.rst, "%-*s ", f.key_w, nm.c_str());
+                    row.addf(!isfinite(itm.val) || itm.val == 0.0 ? th.dim : "", th.rst, "%*s", val_w, vs.c_str());
+                } else {
+                    row.pad(row.vis + f.cell_w);
+                }
+            }
+            box_line(s, th, f.inner, row);
+        }
+    }
+}
+
+void Tui::render_footer(std::string& s, const Frame& f) const {
+    const TuiTheme& th = f.th;
+    char keys_buf[128];
+    if (f.wide)
+        snprintf(keys_buf, sizeof(keys_buf), "[m] %s  [l] %s  [q] stop+eval", f.prim_name.c_str(), f.loss_name.c_str());
+    else
+        snprintf(keys_buf, sizeof(keys_buf), "[m] %s  [q] stop", f.prim_name.c_str());
+    int klen = (int)strlen(keys_buf), nlen = (int)f.snap_note.size();
+    int rem = f.inner - klen - 3 - (nlen > 0 ? nlen + 3 : 0);
+    put(s, "%s╰─ %s%s%s ", th.brd, th.dim, keys_buf, th.brd);
+    if (nlen > 0 && rem >= 1) {
+        append_rep(s, "─", rem);
+        put(s, " %s%s%s ─╯%s\033[K\n", th.ylw, f.snap_note.c_str(), th.brd, th.rst);
+    } else {
+        append_rep(s, "─", std::max(0, f.inner - klen - 3));
+        put(s, "╯%s\033[K\n", th.rst);
+    }
+}
+
 void Tui::render_frame() {
     struct winsize ws = {};
     int cols = (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20) ? (int)ws.ws_col : 104;
-    int term_rows = (ws.ws_row > 10) ? (int)ws.ws_row : 36;
-    int box_w = std::min(std::max(cols, 56), 124);
-    if (cols < 56) box_w = std::max(cols, 36);
-    int inner = box_w - 2;
-    int content_w = inner - 2;
-    bool wide = inner >= 92;
-
+    int box_w = cols < 56 ? std::max(cols, 36) : std::min(cols, 124);
     bool color = getenv("NO_COLOR") == nullptr;
-    TuiTheme th = color ? TuiTheme{"\033[0m", "\033[2m", "\033[1m", "\033[1;36m", "\033[1;32m", "\033[1;33m",
-                                   "\033[1;35m", "\033[38;5;240m"}
-                        : TuiTheme{"", "", "", "", "", "", "", ""};
-    const char* bar_c = color ? "\033[36m" : "";
-    const char* eval_c = color ? "\033[32m" : "";
-    const char* chart_c = color ? "\033[36m" : "";
-    const char* loss_c = color ? "\033[33m" : "";
 
-    int snap_it, snap_prim, snap_loss;
-    long snap_steps;
-    double snap_train, snap_wall, snap_prog, snap_lr, snap_envw, snap_inf, snap_lwait, snap_solved;
+    Frame f;
+    f.term_rows = (ws.ws_row > 10) ? (int)ws.ws_row : 36;
+    f.inner = box_w - 2, f.content_w = f.inner - 2, f.wide = f.inner >= 92;
+    f.th = color ? TuiTheme{"\033[0m", "\033[2m", "\033[1m", "\033[1;36m", "\033[1;32m", "\033[1;33m",
+                            "\033[1;35m", "\033[38;5;240m"}
+                 : TuiTheme{"", "", "", "", "", "", "", ""};
+    f.bar_c = f.chart_c = color ? "\033[36m" : "";
+    f.eval_c = color ? "\033[32m" : "";
+    f.loss_c = color ? "\033[33m" : "";
+    f.eval_mode = in_eval.load(std::memory_order_relaxed);
+    f.edone = eval_done.load(std::memory_order_relaxed);
+    f.etot = eval_total.load(std::memory_order_relaxed);
+
     EpisodeLog agg = {};
-    EpisodeLog ragg[4] = {};
-    double win_dt = 0.0, inst_sps = 0.0;
-    std::vector<double> snap_losses;
+    double win_dt = 0.0;
     std::vector<HistPoint> snap_hist;
-    std::string snap_note;
-    bool eval_mode = in_eval.load(std::memory_order_relaxed);
-    int edone = eval_done.load(std::memory_order_relaxed);
-    int etot = eval_total.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(mu);
-        snap_it = it;
-        snap_steps = steps;
         double now = now_mono();
-        snap_wall = now - meta.t_start;
-        snap_train = eval_mode ? train : fmax(train, now - meta.t_train0);
-        snap_prog = progress;
-        if (!eval_mode && meta.time_limit > 0) snap_prog = fmin(fmax(snap_prog, snap_train / meta.time_limit), 1.0);
-        snap_lr = lr;
-        snap_envw = envwait;
-        snap_inf = infer;
-        snap_lwait = learnwait;
-        snap_solved = solved;
-        snap_losses = latest_losses;
-        snap_hist = hist;
-        snap_note = status_note;
-        snap_prim = primary_idx;
-        snap_loss = loss_idx;
-        for (const auto& s : win) {
-            episode_log_add(&agg, &s.el, 1);
-            for (int q = 0; q < 4; q++) episode_log_add(&ragg[q], &s.rung[q], 1);
-        }
-        if (win.size() >= 2 && win.back().train > win.front().train + 1e-6) {
-            win_dt = win.back().train - win.front().train;
-            inst_sps = (double)(win.back().steps - win.front().steps) / win_dt;
-        } else {
-            win_dt = fmax(train, 1e-9);
-            inst_sps = (double)snap_steps / fmax(snap_train, 1e-9);
-        }
+        f.snap_it = it, f.snap_steps = steps, f.snap_wall = now - meta.t_start;
+        f.snap_train = f.eval_mode ? train : fmax(train, now - meta.t_train0);
+        f.snap_prog = (!f.eval_mode && meta.time_limit > 0) ? fmin(fmax(progress, f.snap_train / meta.time_limit), 1.0)
+                                                            : progress;
+        f.snap_lr = lr, f.snap_envw = envwait, f.snap_inf = infer, f.snap_lwait = learnwait, f.snap_solved = solved;
+        f.snap_losses = latest_losses, snap_hist = hist, f.snap_note = status_note;
+        f.snap_prim = primary_idx, f.snap_loss = loss_idx;
+        aggregate_win(win, f.snap_steps, f.snap_train, &agg, f.ragg, &f.cur_greedy, &f.inst_sps, &win_dt);
     }
 
     double cur_score = episode_log_score(&agg);
-    double cur_ret = agg.n > 0 ? agg.episode_return / agg.n : NAN;
-    double cur_len = agg.n > 0 ? agg.episode_length / agg.n : NAN;
-    double cur_greedy = NAN;
-    for (int q = 3; q >= 0; q--) {
-        if (ragg[q].n > 0) {
-            cur_greedy = episode_log_score(&ragg[q]);
-            break;
-        }
-    }
-    double avg_sps = snap_steps / fmax(snap_train, 1e-9);
-    double eps_rate = agg.n / fmax(win_dt, 1e-9);
+    f.cur_ret = agg.n > 0 ? agg.episode_return / agg.n : NAN;
+    f.cur_len = agg.n > 0 ? agg.episode_length / agg.n : NAN;
+    f.avg_sps = f.snap_steps / fmax(f.snap_train, 1e-9);
+    f.eps_rate = agg.n / fmax(win_dt, 1e-9);
 
-    struct MetricItem {
-        std::string name;
-        double val;
-    };
-    struct MetricGroup {
-        std::string label;
-        std::vector<MetricItem> items;
-    };
-    std::vector<MetricGroup> mgroups;
     int max_key_len = 6;
     for (size_t i = 0; i < meta.stat_names.size(); i++) {
         const std::string& full = meta.stat_names[i];
@@ -619,337 +780,51 @@ void Tui::render_frame() {
         std::string name = slash == std::string::npos ? full : full.substr(slash + 1);
         max_key_len = std::max(max_key_len, (int)name.size());
         size_t gi = 0;
-        while (gi < mgroups.size() && mgroups[gi].label != grp) gi++;
-        if (gi == mgroups.size()) mgroups.push_back({grp, {}});
-        double v = agg.n > 0 ? agg.stat[i] / agg.n : NAN;
-        mgroups[gi].items.push_back({name, v});
+        while (gi < f.mgroups.size() && f.mgroups[gi].label != grp) gi++;
+        if (gi == f.mgroups.size()) f.mgroups.push_back({grp, {}});
+        f.mgroups[gi].items.push_back({name, agg.n > 0 ? agg.stat[i] / agg.n : NAN});
     }
-    const int label_w = 7;
-    const int val_w = 7;
-    const int min_key_w = std::min(std::max(max_key_len, 6), 11);
-    const int sep_w = 3;  // " │ "
-    int m_ncols = std::max(1, (content_w - label_w + sep_w) / (min_key_w + 1 + val_w + sep_w));
-    int cell_w = (content_w - label_w - sep_w * (m_ncols - 1)) / m_ncols;
-    int key_w = std::max(4, cell_w - 1 - val_w);
-    int metrics_rows = 0;
-    if (!mgroups.empty()) {
-        metrics_rows = 1;
-        for (const auto& g : mgroups) metrics_rows += ((int)g.items.size() + m_ncols - 1) / m_ncols;
-    }
+    const int label_w = 7, val_w = 7, sep_w = 3;
+    f.m_ncols = std::max(1, (f.content_w - label_w + sep_w) / (std::min(std::max(max_key_len, 6), 11) + 1 + val_w + sep_w));
+    f.cell_w = (f.content_w - label_w - sep_w * (f.m_ncols - 1)) / f.m_ncols;
+    f.key_w = std::max(4, f.cell_w - 1 - val_w);
+    int metrics_rows = f.mgroups.empty() ? 0 : 1;
+    for (const auto& g : f.mgroups) metrics_rows += ((int)g.items.size() + f.m_ncols - 1) / f.m_ncols;
+    f.chart_h = std::min(std::max(f.term_rows - (1 + 3 + (f.wide ? 6 : 12) + 1) - metrics_rows, 3), 7);
 
-    int fixed_rows = 1 + 3 + (wide ? 6 : 12) + 1;
-    int avail_chart = term_rows - fixed_rows - metrics_rows;
-    int chart_h = std::min(std::max(avail_chart, 3), 7);
-
-    std::string prim_name;
-    double prim_now = NAN;
-    if (snap_prim == 0) prim_name = "score", prim_now = cur_score;
-    else if (snap_prim == 1) prim_name = "greedy", prim_now = cur_greedy;
-    else if (snap_prim == 2) prim_name = "return", prim_now = cur_ret;
-    else if (snap_prim == 3) prim_name = "length", prim_now = cur_len;
-    else {
-        size_t si_idx = (size_t)(snap_prim - 4);
-        prim_name = meta.stat_names[si_idx];
-        prim_now = agg.n > 0 ? agg.stat[si_idx] / agg.n : NAN;
-    }
-
-    std::string loss_name;
-    double loss_now = NAN;
-    if (snap_loss < (int)meta.log_names.size()) {
-        loss_name = meta.log_names[(size_t)snap_loss];
-        loss_now = snap_losses[(size_t)snap_loss];
+    static const char* kPrimNames[4] = {"score", "greedy", "return", "length"};
+    if (f.snap_prim < 4) {
+        f.prim_name = kPrimNames[f.snap_prim];
+        const double vals[4] = {cur_score, f.cur_greedy, f.cur_ret, f.cur_len};
+        f.prim_now = vals[f.snap_prim];
     } else {
-        loss_name = "sps";
-        loss_now = inst_sps;
+        size_t si_idx = (size_t)(f.snap_prim - 4);
+        f.prim_name = meta.stat_names[si_idx];
+        f.prim_now = agg.n > 0 ? agg.stat[si_idx] / agg.n : NAN;
     }
+    bool have_loss = f.snap_loss < (int)meta.log_names.size();
+    f.loss_name = have_loss ? meta.log_names[(size_t)f.snap_loss] : "sps";
+    f.loss_now = have_loss ? f.snap_losses[(size_t)f.snap_loss] : f.inst_sps;
 
-    std::vector<double> ts, pvals, lvals;
-    ts.reserve(snap_hist.size());
-    pvals.reserve(snap_hist.size());
-    lvals.reserve(snap_hist.size());
-    double prim_best = isfinite(prim_now) ? prim_now : -INFINITY;
-    double loss_min = isfinite(loss_now) ? loss_now : INFINITY;
+    f.ts.reserve(snap_hist.size()), f.pvals.reserve(snap_hist.size()), f.lvals.reserve(snap_hist.size());
+    f.prim_best = isfinite(f.prim_now) ? f.prim_now : -INFINITY;
+    f.loss_min = isfinite(f.loss_now) ? f.loss_now : INFINITY;
     for (const auto& h : snap_hist) {
-        ts.push_back(h.t);
-        double pv = NAN;
-        if (snap_prim == 0) pv = h.score;
-        else if (snap_prim == 1) pv = h.greedy;
-        else if (snap_prim == 2) pv = h.ret;
-        else if (snap_prim == 3) pv = h.len;
-        else pv = h.env[(size_t)(snap_prim - 4)];
-        pvals.push_back(pv);
-        if (isfinite(pv)) prim_best = fmax(prim_best, pv);
-
-        double lv = snap_loss < (int)h.loss.size() ? h.loss[(size_t)snap_loss] : h.sps;
-        lvals.push_back(lv);
-        if (isfinite(lv)) loss_min = fmin(loss_min, lv);
+        f.ts.push_back(h.t);
+        double pv = pick_hist_val(h, f.snap_prim);
+        f.pvals.push_back(pv);
+        if (isfinite(pv)) f.prim_best = fmax(f.prim_best, pv);
+        double lv = f.snap_loss < (int)h.loss.size() ? h.loss[(size_t)f.snap_loss] : h.sps;
+        f.lvals.push_back(lv);
+        if (isfinite(lv)) f.loss_min = fmin(f.loss_min, lv);
     }
 
-    std::string s;
+    std::string s = "\033[?2026h\033[H";
     s.reserve(8192);
-    s += "\033[?2026h\033[H";
-
-    {
-        char title_meta[128];
-        snprintf(title_meta, sizeof(title_meta), "%s %s · %d×%d/M%d", meta.trunk.c_str(), si((double)meta.params).c_str(),
-                 meta.N, meta.T, meta.M);
-        char right_hdr[80];
-        double pct = eval_mode ? (etot > 0 ? (double)edone / etot : 1.0) : snap_prog;
-        if (eval_mode) snprintf(right_hdr, sizeof(right_hdr), "EVAL %d/%d", edone, etot);
-        else snprintf(right_hdr, sizeof(right_hdr), "%5.1f%%  it %d/%d", 100.0 * pct, snap_it, meta.iters);
-
-        int env_len = utf8_vis(meta.env_name.c_str());
-        int meta_vis = utf8_vis(title_meta);
-        int rh_len = (int)strlen(right_hdr);
-        bool show_meta = inner - env_len - meta_vis - rh_len - 22 >= 0;
-        int left_vis = env_len + (show_meta ? 3 + meta_vis : 0);
-        int bar_w = std::max(8, std::min(22, inner - left_vis - rh_len - 10));
-        int full = (int)lround(fmin(fmax(pct, 0.0), 1.0) * bar_w);
-        int mid_dash = std::max(1, inner - left_vis - bar_w - rh_len - 7);
-
-        put(s, "%s╭─ %s%s%s", th.brd, th.cyn, meta.env_name.c_str(), th.rst);
-        if (show_meta) put(s, " %s· %s%s", th.dim, title_meta, th.rst);
-        put(s, "%s ", th.brd);
-        for (int i = 0; i < mid_dash; i++) s += "─";
-        put(s, " %s", eval_mode ? eval_c : (pct >= 0.999 ? eval_c : bar_c));
-        for (int i = 0; i < full; i++) s += "━";
-        put(s, "%s", th.brd);
-        for (int i = 0; i < bar_w - full; i++) s += "─";
-        put(s, " %s%s%s ─╮%s\033[K\n", eval_mode ? th.grn : th.bld, right_hdr, th.brd, th.rst);
-    }
-
-    {
-        char psum[96];
-        if (snap_prim == 0 && isfinite(cur_greedy)) {
-            snprintf(psum, sizeof(psum), "now %s · grd %s · best %s", fmt_val(prim_now).c_str(),
-                     fmt_val(cur_greedy).c_str(), isfinite(prim_best) ? fmt_val(prim_best).c_str() : "-");
-        } else {
-            snprintf(psum, sizeof(psum), "now %s · best %s", fmt_val(prim_now).c_str(),
-                     isfinite(prim_best) ? fmt_val(prim_best).c_str() : "-");
-        }
-        if (wide) {
-            int cw = (content_w - 3) / 2;
-            int rw = content_w - 3 - cw;
-            char lsum[96];
-            if (snap_loss < (int)meta.log_names.size())
-                snprintf(lsum, sizeof(lsum), "now %s · min %s", fmt_val(loss_now).c_str(),
-                         isfinite(loss_min) ? fmt_val(loss_min).c_str() : "-");
-            else
-                snprintf(lsum, sizeof(lsum), "now %s/s · avg %s/s", si(inst_sps).c_str(), si(avg_sps).c_str());
-
-            auto left_c = draw_braille_chart(prim_name, psum, ts, pvals, cw, chart_h, chart_c, th);
-            auto right_c = draw_braille_chart(loss_name, lsum, ts, lvals, rw, chart_h, loss_c, th);
-            for (size_t i = 0; i < left_c.size(); i++) {
-                LineBuf row;
-                row.buf = left_c[i].buf;
-                row.vis = left_c[i].vis;
-                row.add("", th.rst, "   ", 3);
-                row.buf += right_c[i].buf;
-                row.vis += right_c[i].vis;
-                box_line(s, th, inner, row);
-            }
-        } else {
-            auto ch = draw_braille_chart(prim_name, psum, ts, pvals, content_w, chart_h, chart_c, th);
-            for (const auto& ln : ch) box_line(s, th, inner, ln);
-        }
-    }
-
-    int split_lw = wide ? (inner - 5) / 2 : content_w;
-    int split_rw = wide ? (inner - 5) - split_lw : content_w;
-    std::vector<LineBuf> rt_lines, lrn_lines;
-    {
-        double eta = snap_prog > 1e-4 ? snap_train * (1.0 - snap_prog) / snap_prog : NAN;
-        LineBuf l0;
-        l0.add(th.dim, th.rst, "time  ");
-        l0.addf(th.bld, th.rst, "%-7s", fmt_dur(snap_wall).c_str());
-        l0.add(th.dim, th.rst, " eta ");
-        l0.addf("", th.rst, "%-7s", fmt_dur(eta).c_str());
-        if (snap_solved >= 0 && l0.vis + 14 <= split_lw) {
-            l0.add(th.grn, th.rst, " solved ");
-            l0.add(th.grn, th.rst, fmt_dur(snap_solved).c_str());
-        }
-        rt_lines.push_back(std::move(l0));
-
-        LineBuf l1;
-        l1.add(th.dim, th.rst, "steps ");
-        std::string st = si((double)snap_steps) + "/" + si((double)meta.total_steps);
-        l1.add("", th.rst, st.c_str());
-        l1.pad(std::min(split_lw - 14, 21));
-        l1.add(th.dim, th.rst, " sps ");
-        l1.addf(th.cyn, th.rst, "%s/s", si(inst_sps).c_str());
-        rt_lines.push_back(std::move(l1));
-
-        LineBuf l2;
-        l2.add(th.dim, th.rst, "ep/s  ");
-        l2.addf("", th.rst, "%-7s", si(eps_rate).c_str());
-        l2.add(th.dim, th.rst, " ret ");
-        l2.addf("", th.rst, "%-7s", fmt_val(cur_ret).c_str());
-        l2.add(th.dim, th.rst, " len ");
-        l2.addf("", th.rst, "%s", isfinite(cur_len) ? fmt_val(cur_len).c_str() : "-");
-        rt_lines.push_back(std::move(l2));
-
-        double t_tot = fmax(snap_train, 1e-9);
-        double f_env = fmin(fmax(snap_envw / t_tot, 0.0), 1.0);
-        double f_inf = fmin(fmax(snap_inf / t_tot, 0.0), 1.0 - f_env);
-        double f_lrn = fmin(fmax(snap_lwait / t_tot, 0.0), 1.0 - f_env - f_inf);
-        int pbar = std::min(28, std::max(10, split_lw - 10));
-        int w_env = (int)lround(f_env * pbar);
-        int w_inf = (int)lround(f_inf * pbar);
-        int w_lrn = (int)lround(f_lrn * pbar);
-        if (w_env + w_inf + w_lrn > pbar) w_lrn = std::max(0, pbar - w_env - w_inf);
-        int w_oth = std::max(0, pbar - w_env - w_inf - w_lrn);
-
-        LineBuf l3;
-        l3.add(th.dim, th.rst, "pipe  ");
-        l3.add(th.brd, th.rst, "[");
-        auto add_seg = [&](const char* col, const char* ch, int w) {
-            if (w <= 0) return;
-            std::string b;
-            for (int i = 0; i < w; i++) b += ch;
-            l3.add(col, th.rst, b.c_str(), w);
-        };
-        add_seg(th.cyn, "█", w_env);
-        add_seg(th.ylw, "▓", w_inf);
-        add_seg(th.mag, "▒", w_lrn);
-        add_seg(th.dim, "░", w_oth);
-        l3.add(th.brd, th.rst, "]");
-        rt_lines.push_back(std::move(l3));
-
-        LineBuf l4;
-        l4.add("", th.rst, "      ", 6);
-        l4.addf(th.cyn, th.rst, "env %.0f%%", 100.0 * f_env);
-        l4.add("", th.rst, "  ");
-        l4.addf(th.ylw, th.rst, "inf %.0f%%", 100.0 * f_inf);
-        l4.add("", th.rst, "  ");
-        l4.addf(th.mag, th.rst, "lrn %.0f%%", 100.0 * f_lrn);
-        rt_lines.push_back(std::move(l4));
-    }
-
-    {
-        LineBuf r0;
-        for (size_t i = 0; i < meta.log_names.size(); i++) {
-            std::string v = fmt_val(snap_losses[i]);
-            int add_w = (i ? 2 : 0) + (int)meta.log_names[i].size() + 1 + (int)v.size();
-            if (r0.vis + add_w > split_rw - 10) break;
-            if (i) r0.add("", th.rst, "  ");
-            r0.add(th.dim, th.rst, meta.log_names[i].c_str());
-            r0.add("", th.rst, " ");
-            r0.add("", th.rst, v.c_str());
-        }
-        if (isfinite(snap_lr)) {
-            std::string lrs = fmt_val(snap_lr);
-            if (r0.vis + 5 + (int)lrs.size() <= split_rw) {
-                r0.add("", th.rst, "  ");
-                r0.add(th.dim, th.rst, "lr ");
-                r0.add("", th.rst, lrs.c_str());
-            }
-        }
-        lrn_lines.push_back(std::move(r0));
-
-        auto e_at = [&](long row) {
-            return meta.eps_ratio < 1.0 && meta.N > 1
-                       ? meta.eps_max * pow(meta.eps_ratio, (double)row / (meta.N - 1))
-                       : meta.eps_max;
-        };
-        for (int q = 0; q < 4; q++) {
-            LineBuf rq;
-            double e_hi = e_at((long)q * meta.N / 4);
-            double e_lo = e_at((long)(q + 1) * meta.N / 4 - 1);
-            std::string erng = fmt_val(e_hi) + ".." + fmt_val(e_lo);
-            rq.add(th.dim, th.rst, "ε ", 2);
-            rq.addf(q == 3 ? th.grn : th.dim, th.rst, "%-14s", erng.c_str());
-            double sc = ragg[q].n > 0 ? episode_log_score(&ragg[q]) : NAN;
-            double ln = ragg[q].n > 0 ? ragg[q].episode_length / ragg[q].n : NAN;
-            rq.add(th.dim, th.rst, " score ");
-            rq.addf(q == 3 ? th.grn : "", th.rst, "%-6s", fmt_val(sc).c_str());
-            if (rq.vis + 11 <= split_rw) {
-                rq.add(th.dim, th.rst, " len ");
-                rq.addf(q == 3 ? th.grn : "", th.rst, "%-5s", fmt_val(ln).c_str());
-            }
-            if (q == 3 && rq.vis + 2 <= split_rw) rq.add(th.grn, th.rst, " ◀", 2);
-            lrn_lines.push_back(std::move(rq));
-        }
-    }
-
-    if (wide) {
-        put(s, "%s├─ %sruntime%s ", th.brd, th.dim, th.brd);
-        for (int i = 0; i < std::max(0, split_lw + 2 - 10); i++) s += "─";
-        put(s, "┬─ %slearner & ε-ladder%s ", th.dim, th.brd);
-        for (int i = 0; i < std::max(0, split_rw + 2 - 21); i++) s += "─";
-        put(s, "┤%s\033[K\n", th.rst);
-        for (size_t i = 0; i < 5; i++) {
-            put(s, "%s│%s ", th.brd, th.rst);
-            s += rt_lines[i].buf;
-            if (rt_lines[i].vis < split_lw) s.append((size_t)(split_lw - rt_lines[i].vis), ' ');
-            put(s, " %s│%s ", th.brd, th.rst);
-            s += lrn_lines[i].buf;
-            if (lrn_lines[i].vis < split_rw) s.append((size_t)(split_rw - lrn_lines[i].vis), ' ');
-            put(s, " %s│%s\033[K\n", th.brd, th.rst);
-        }
-    } else {
-        box_rule(s, th, inner, "runtime");
-        for (const auto& ln : rt_lines) box_line(s, th, inner, ln);
-        box_rule(s, th, inner, "learner & ε-ladder");
-        for (const auto& ln : lrn_lines) box_line(s, th, inner, ln);
-    }
-
-    if (!mgroups.empty()) {
-        if (wide) {
-            put(s, "%s├─ %smetrics%s ", th.brd, th.dim, th.brd);
-            for (int i = 0; i < std::max(0, split_lw + 2 - 10); i++) s += "─";
-            put(s, "┴");
-            for (int i = 0; i < std::max(0, split_rw + 2); i++) s += "─";
-            put(s, "┤%s\033[K\n", th.rst);
-        } else {
-            box_rule(s, th, inner, "metrics");
-        }
-        int emitted = 0;
-        int max_m_rows = std::max(2, term_rows - (1 + chart_h + 3 + (wide ? 6 : 12) + 2));
-        for (const auto& g : mgroups) {
-            for (size_t idx = 0; idx < g.items.size(); idx += (size_t)m_ncols) {
-                if (emitted >= max_m_rows) break;
-                LineBuf row;
-                if (idx == 0) row.addf(th.cyn, th.rst, "%-6.6s ", g.label.c_str());
-                else row.add("", th.rst, "       ", 7);
-                for (int c = 0; c < m_ncols; c++) {
-                    if (c > 0) row.add(th.brd, th.rst, " │ ", 3);
-                    size_t j = idx + (size_t)c;
-                    if (j < g.items.size()) {
-                        const auto& itm = g.items[j];
-                        std::string nm = (int)itm.name.size() > key_w ? itm.name.substr(0, (size_t)key_w) : itm.name;
-                        std::string vs = fmt_val(itm.val);
-                        if ((int)vs.size() > val_w) vs = vs.substr(0, (size_t)val_w);
-                        bool dim_v = !isfinite(itm.val) || itm.val == 0.0;
-                        row.addf(th.dim, th.rst, "%-*s ", key_w, nm.c_str());
-                        row.addf(dim_v ? th.dim : "", th.rst, "%*s", val_w, vs.c_str());
-                    } else {
-                        row.pad(row.vis + cell_w);
-                    }
-                }
-                box_line(s, th, inner, row);
-                emitted++;
-            }
-        }
-    }
-
-    {
-        char keys_buf[128];
-        if (wide)
-            snprintf(keys_buf, sizeof(keys_buf), "[m] %s  [l] %s  [q] stop+eval", prim_name.c_str(), loss_name.c_str());
-        else
-            snprintf(keys_buf, sizeof(keys_buf), "[m] %s  [q] stop", prim_name.c_str());
-        int klen = (int)strlen(keys_buf);
-        int nlen = (int)snap_note.size();
-        int rem = inner - klen - 3 - (nlen > 0 ? nlen + 3 : 0);
-        put(s, "%s╰─ %s%s%s ", th.brd, th.dim, keys_buf, th.brd);
-        if (nlen > 0 && rem >= 1) {
-            for (int i = 0; i < rem; i++) s += "─";
-            put(s, " %s%s%s ─╯%s\033[K\n", th.ylw, snap_note.c_str(), th.brd, th.rst);
-        } else {
-            for (int i = 0; i < std::max(0, inner - klen - 3); i++) s += "─";
-            put(s, "╯%s\033[K\n", th.rst);
-        }
-    }
+    render_header(s, f);
+    render_charts(s, f);
+    render_losses(s, f);
+    render_footer(s, f);
     s += "\033[J\033[?2026l";
     ssize_t r = write(STDOUT_FILENO, s.data(), s.size());
     (void)r;
@@ -970,24 +845,23 @@ static void jnum(FILE* f, double v) {
     else fputs("null", f);
 }
 
+static void jfield(FILE* f, const char* key, double v) {
+    fprintf(f, ",\"%s\":", jesc(key).c_str());
+    jnum(f, v);
+}
+
 void log_line(const LogTick& k) {
     printf("it %4d | steps %9ld | %6.2fs | sps %8.0f | score %7.2f (n %5.0f) |", k.it, k.steps, k.wall, k.sps,
            k.score, k.n);
     for (const auto& kv : k.stats) printf(" %s %.3g", kv.first.c_str(), kv.second);
     printf("\n");
-    if (!k.env_stats.empty()) {
-        bool any = false;
+    bool has_env = false;
+    for (const auto& kv : k.env_stats) has_env |= isfinite(kv.second);
+    if (has_env) {
+        printf("     | env:");
         for (const auto& kv : k.env_stats)
-            if (isfinite(kv.second)) {
-                any = true;
-                break;
-            }
-        if (any) {
-            printf("     | env:");
-            for (const auto& kv : k.env_stats)
-                if (isfinite(kv.second)) printf(" %s %.3g", kv.first.c_str(), kv.second);
-            printf("\n");
-        }
+            if (isfinite(kv.second)) printf(" %s %.3g", kv.first.c_str(), kv.second);
+        printf("\n");
     }
     if (!isnan(k.lr)) printf("     | lr %.3g\n", k.lr);
     fflush(stdout);
@@ -1006,9 +880,8 @@ void JsonlLogger::open(const char* path, const char* env_name, const Config* cfg
     bool first = true;
     for (int i = 0; i < cfg->n; i++) {
         if (strncmp(cfg->key[i], "sweep.", 6) == 0) continue;
-        if (!first) fputc(',', f);
+        fprintf(f, "%s\"%s\":\"%s\"", first ? "" : ",", jesc(cfg->key[i]).c_str(), jesc(cfg->val[i]).c_str());
         first = false;
-        fprintf(f, "\"%s\":\"%s\"", jesc(cfg->key[i]).c_str(), jesc(cfg->val[i]).c_str());
     }
     fputs("}}\n", f);
     fflush(f);
@@ -1016,37 +889,19 @@ void JsonlLogger::open(const char* path, const char* env_name, const Config* cfg
 
 void JsonlLogger::tick(const LogTick& k) {
     if (!f) return;
-    fprintf(f, "{\"event\":\"tick\",\"it\":%d,\"steps\":%ld,\"wall\":", k.it, k.steps);
-    jnum(f, k.wall);
-    fputs(",\"train\":", f);
-    jnum(f, k.train);
-    fputs(",\"sps\":", f);
-    jnum(f, k.sps);
-    fputs(",\"score\":", f);
-    jnum(f, k.score);
-    fputs(",\"n\":", f);
-    jnum(f, k.n);
-    fputs(",\"return\":", f);
-    jnum(f, k.ret);
-    fputs(",\"length\":", f);
-    jnum(f, k.len);
-    for (const auto& kv : k.stats) {
-        fprintf(f, ",\"%s\":", jesc(kv.first.c_str()).c_str());
-        jnum(f, kv.second);
-    }
+    fprintf(f, "{\"event\":\"tick\",\"it\":%d,\"steps\":%ld", k.it, k.steps);
+    jfield(f, "wall", k.wall), jfield(f, "train", k.train), jfield(f, "sps", k.sps);
+    jfield(f, "score", k.score), jfield(f, "n", k.n), jfield(f, "return", k.ret), jfield(f, "length", k.len);
+    for (const auto& kv : k.stats) jfield(f, kv.first.c_str(), kv.second);
     if (!k.env_stats.empty()) {
         fputs(",\"env\":{", f);
         for (size_t i = 0; i < k.env_stats.size(); i++) {
-            if (i) fputc(',', f);
-            fprintf(f, "\"%s\":", jesc(k.env_stats[i].first.c_str()).c_str());
+            fprintf(f, "%s\"%s\":", i ? "," : "", jesc(k.env_stats[i].first.c_str()).c_str());
             jnum(f, k.env_stats[i].second);
         }
         fputc('}', f);
     }
-    if (!isnan(k.lr)) {
-        fputs(",\"lr\":", f);
-        jnum(f, k.lr);
-    }
+    if (!isnan(k.lr)) jfield(f, "lr", k.lr);
     fputs("}\n", f);
     fflush(f);
 }
@@ -1054,10 +909,7 @@ void JsonlLogger::tick(const LogTick& k) {
 void JsonlLogger::result(const std::vector<std::pair<std::string, double>>& kv) {
     if (!f) return;
     fputs("{\"event\":\"result\"", f);
-    for (const auto& x : kv) {
-        fprintf(f, ",\"%s\":", jesc(x.first.c_str()).c_str());
-        jnum(f, x.second);
-    }
+    for (const auto& x : kv) jfield(f, x.first.c_str(), x.second);
     fputs("}\n", f);
     fflush(f);
 }
@@ -1088,17 +940,16 @@ int run_play(const EnvPlugin* ep, Config* c) {
     int last_act = -1, ep_num = 0;
     float last_rew = 0.0f;
     EpisodeLog prev_log = ep->read_log(envs, 0);
+    auto do_reset = [&]() {
+        ep->reset(envs, 0);
+        last_act = -1;
+        last_rew = 0.0f;
+    };
     while (!ep->window_should_close()) {
-        if (!ep->render_busy && ep->key_pressed(ROE_KEY_R)) {
-            ep->reset(envs, 0);
-            last_act = -1;
-            last_rew = 0.0f;
-        }
+        if (!ep->render_busy && ep->key_pressed(ROE_KEY_R)) do_reset();
         int ha = ep->human_action(envs, 0, act.data());
         if (ha < 0) {
-            ep->reset(envs, 0);
-            last_act = -1;
-            last_rew = 0.0f;
+            do_reset();
         } else if (ha > 0) {
             ep->step_range(envs, 0, 1, NULL, 0);
             last_act = act[0];

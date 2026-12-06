@@ -178,10 +178,10 @@ std::vector<Tensor> extern_op(const ExternOp& op, const std::vector<Tensor>& inp
     if (!op.host) detail::fail(s, "extern %s: no host function", op.name.c_str());
     if (op.outputs.empty()) detail::fail(s, "extern %s: no outputs", op.name.c_str());
     detail::GraphImpl& gi = detail::gi_of(inputs[0], s);
-    detail::ExternCall call{op, {}};
+    detail::ExternCall call{op, {}, {}};
     for (const Tensor& t : inputs) call.inputs.push_back(detail::node_of(gi, t, s));
     int64_t idx = (int64_t)gi.externs.size();
-    gi.externs.push_back(call);
+    gi.externs.push_back(std::move(call));
     uint32_t c = detail::mk(gi, Op::Extern, DType::F32, Shape{1}, detail::NONE, detail::NONE, detail::NONE, s, 0, 0, idx);
     bool diff = false;
     for (uint32_t i : gi.externs[idx].inputs) diff |= op.vjp && !(gi.nodes[i].flags & detail::NF_NONDIFF);
@@ -190,6 +190,7 @@ std::vector<Tensor> extern_op(const ExternOp& op, const std::vector<Tensor>& inp
         uint32_t o = detail::mk(gi, Op::ExternOut, op.outputs[k].dt, op.outputs[k].shape, c, detail::NONE, detail::NONE, s, 0,
                                 0, (int64_t)k);
         if (diff && op.outputs[k].dt != DType::I32 && op.outputs[k].dt != DType::U8) gi.nodes[o].flags &= (uint8_t)~detail::NF_NONDIFF;
+        gi.externs[idx].outputs.push_back(o);
         out.push_back(detail::wrap(gi, o));
     }
     return out;
@@ -205,12 +206,9 @@ Tensor table_lookup_monotone(Tensor table, Tensor x, double lo, double hi, Site 
 Tensor normal(Tensor key, const char* tag, Shape sh, Site s) {
     detail::GraphImpl& gi = detail::gi_of(key, s);
     if (key.dtype() != DType::I32 || key.shape().numel() != 1) detail::fail(s, "normal: key must be one i32");
-    return detail::wrap(gi, detail::mk(gi, Op::Normal, DType::F32, sh, key.id_, detail::NONE, detail::NONE, s, 0, 0,
-                                       [&] {
-                                           uint32_t h = 2166136261u;
-                                           for (const char* p = tag; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
-                                           return h;
-                                       }()));
+    uint32_t h = 2166136261u;
+    for (const char* p = tag; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+    return detail::wrap(gi, detail::mk(gi, Op::Normal, DType::F32, sh, key.id_, detail::NONE, detail::NONE, s, 0, 0, h));
 }
 Tensor scan(Tensor a, Tensor b, State& st, Site s) {
     detail::GraphImpl& gi = detail::gi_of(a, s);
@@ -250,12 +248,16 @@ Tensor Graph::input(const char* name, Shape sh, DType dt, const void* dev, Site 
     return detail::wrap(*impl_, detail::add_input(*impl_, name, sh, dt, dev, s, 0));
 }
 
+static void check_unique(const std::vector<detail::Named>& list, const char* kind, const char* name, Site s) {
+    for (const detail::Named& n : list)
+        if (n.name == name) detail::fail(s, "%s %s declared twice", kind, name);
+}
+
 Tensor Graph::stat(const char* name, Tensor per_row, Site s) {
     detail::GraphImpl& gi = *impl_;
     Shape sh = per_row.shape();
     if (sh.numel() != sh.d[0]) detail::fail(s, "stat %s: one value per row, got %s", name, detail::shape_str(sh).c_str());
-    for (const detail::Named& n : gi.stats)
-        if (n.name == name) detail::fail(s, "stat %s declared twice", name);
+    check_unique(gi.stats, "stat", name, s);
     Tensor t = sum_rows(per_row, s);
     gi.stats.push_back({name, t.id_});
     return t;
@@ -263,16 +265,14 @@ Tensor Graph::stat(const char* name, Tensor per_row, Site s) {
 void Graph::log(const char* name, Tensor scalar, Site s) {
     detail::GraphImpl& gi = *impl_;
     if (scalar.shape().numel() != 1) detail::fail(s, "log %s: not a scalar", name);
-    for (const detail::Named& n : gi.logs)
-        if (n.name == name) detail::fail(s, "log %s declared twice", name);
+    check_unique(gi.logs, "log", name, s);
     uint32_t id = detail::mk(gi, Op::LogOut, DType::F32, Shape{1}, scalar.id_, detail::NONE, detail::NONE, s, 0, 0,
                              (int64_t)gi.logs.size());
     gi.logs.push_back({name, id});
 }
 void Graph::output(const char* name, Tensor x, Site s) {
     detail::GraphImpl& gi = *impl_;
-    for (const detail::Named& n : gi.outputs)
-        if (n.name == name) detail::fail(s, "output %s declared twice", name);
+    check_unique(gi.outputs, "output", name, s);
     uint32_t id = detail::mk(gi, Op::Output, x.dtype(), x.shape(), x.id_, detail::NONE, detail::NONE, s, 0, 0,
                              (int64_t)gi.outputs.size());
     gi.outputs.push_back({name, id});
@@ -562,15 +562,11 @@ GradCheckReport gradcheck(Graph& g, Tensor loss, const HostFeed& feed, GradCheck
     double atol = 1e-7 * scale + 1e-300;
     for (const Sample& s : smp) {
         double rel = std::max(0.0, std::fabs(s.num - s.an) - s.noise) / (std::fabs(s.num) + std::fabs(s.an) + atol);
+        const Node& ln = gi.nodes[s.leaf];
+        const std::string& lname = ln.op == Op::Input ? gi.inputs[ln.i[0]].name
+                                                      : gi.params[ln.i[0]].group->specs[gi.params[ln.i[0]].id].path;
         char buf[256];
-        snprintf(buf, sizeof(buf), "%s[%ld] (analytic %.9g, numeric %.9g)",
-                 [&]() -> const std::string& {
-                     const Node& n = gi.nodes[s.leaf];
-                     if (n.op == Op::Input) return gi.inputs[n.i[0]].name;
-                     const Param& p = gi.params[n.i[0]];
-                     return p.group->specs[p.id].path;
-                 }().c_str(),
-                 s.k, s.an, s.num);
+        snprintf(buf, sizeof(buf), "%s[%ld] (analytic %.9g, numeric %.9g)", lname.c_str(), s.k, s.an, s.num);
         if (rel > o.tol && std::min(std::fabs(s.fwd - s.an), std::fabs(s.bwd - s.an)) < 0.01 * std::fabs(s.fwd - s.bwd)) {
             rep.kinks++;
             if (rep.kinks <= 4) rep.kink_list += std::string(rep.kink_list.empty() ? "" : "; ") + buf;

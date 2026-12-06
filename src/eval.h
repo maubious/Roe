@@ -27,4 +27,7 @@ struct EvalCtx {
 };
 
 EvalResult evaluate(const EvalCtx& ctx, const Config* c);
+EvalResult run_eval_render(const EvalCtx& ctx, const Config* c);
+void run_eval_probe(const EvalCtx& ctx, const Config* c);
+void run_eval_score(const EvalCtx& ctx, const Config* c);
 int run_eval(const EnvPlugin* ep, Config* c);

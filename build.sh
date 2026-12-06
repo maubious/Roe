@@ -5,7 +5,28 @@
 # environment plugin build/envs/ENV.so + ./roe. Uses hipcc on ROCm, nvcc on CUDA.
 set -euo pipefail
 cd "$(dirname "$0")"
-target=${1:?usage: build.sh ENV|--all [--debug] [extra flags...]}
+usage() {
+    local envs=()
+    for d in envs/*/; do
+        local e=$(basename "$d")
+        [[ -f envs/$e/$e.h ]] && envs+=("$e")
+    done
+    cat <<EOF
+Usage: ./build.sh ENV|--all [--debug] [extra flags...] | ./build.sh --help
+Options: --all (all envs), --debug (-O0 -g), --help/-h
+Env vars: GPU_ARCH (default: native), RAYLIB_DIR, ROCM_PATH
+Environments: ${envs[*]:-(none)}
+EOF
+}
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+    usage
+    exit 0
+fi
+if [[ -z ${1:-} ]]; then
+    usage >&2
+    exit 1
+fi
+target=$1
 shift
 opt="-O3"
 tag="rel"
@@ -94,66 +115,39 @@ compile_bg() {
     ("$@" -o "$out.tmp" && mv "$out.tmp" "$out") &
     pids+=($!)
 }
+build_host() { local out=$1; shift; needs_build "$out" "$@" && compile_bg "$out" "${host_cc[@]}" "${extra[@]}" -c "$1" || true; }
+build_gpu()  { local out=$1; shift; needs_build "$out" "$@" && compile_bg "$out" "${gpu_cc[@]}"  "${extra[@]}" -c "$1" || true; }
 
-ad_host_deps=(src/ad/ad_host.cpp src/ad/api.h src/ad/lib.h src/ad/ir.h src/ad/params.h src/ad/autodiff.h src/ad/host.h)
-if needs_build "$objdir/ad_host.o" "${ad_host_deps[@]}"; then
-    compile_bg "$objdir/ad_host.o" "${host_cc[@]}" "${extra[@]}" -c src/ad/ad_host.cpp
+build_host "$objdir/ad_host.o" src/ad/ad_host.cpp src/ad/api.h src/ad/lib.h src/ad/ir.h src/ad/params.h src/ad/autodiff.h src/ad/host.h
+build_gpu "$objdir/gemm.o" src/gemm.cu src/gemm.cuh src/wmma.cuh src/gpu.h src/cache.h
+build_gpu "$objdir/optim.o" src/optim.cu src/nn.cuh src/normuon.cuh src/gemm.cuh src/gpu.h src/cache.h
+
+ad_compile_objs=()
+if [[ -f src/ad/ad_compile.cpp ]]; then
+    build_host "$objdir/ad_compile.o" src/ad/ad_compile.cpp src/ad/compile.h src/ad/codegen.h src/ad/autodiff.h src/ad/ir.h src/ad/params.h src/ad/api.h
+    ad_compile_objs=("$objdir/ad_compile.o")
+    build_gpu "$objdir/ad_gpu.o" src/ad/ad_gpu.cu src/ad/program.h src/ad/launch.h src/ad/jit.h src/ad/ir.h src/ad/params.h src/ad/api.h src/gemm.cuh src/gpu.h src/cache.h
+else
+    build_gpu "$objdir/ad_gpu.o" src/ad/ad_gpu.cu src/ad/program.h src/ad/launch.h src/ad/jit.h src/ad/codegen.h src/ad/compile.h src/ad/autodiff.h src/ad/ir.h src/ad/params.h src/ad/api.h src/gemm.cuh src/gpu.h src/cache.h
 fi
 
-gemm_deps=(src/gemm.cu src/gemm.cuh src/wmma.cuh src/gpu.h src/cache.h)
-if needs_build "$objdir/gemm.o" "${gemm_deps[@]}"; then
-    compile_bg "$objdir/gemm.o" "${gpu_cc[@]}" "${extra[@]}" -c src/gemm.cu
+build_gpu "$objdir/pqn_kernels.o" src/pqn/kernels.cu src/pqn/kernels.cuh src/pqn/model.h src/ad/api.h src/ad/lib.h src/ad/conv.h src/ad/program.h src/nn.cuh src/normuon.cuh src/gemm.cuh src/gpu.h src/config.h
+
+codec_objs=()
+balatro_codec_deps=(src/codecs/balatro.cu src/codecs/balatro.h src/codecs/registry.h src/pqn/model.h src/pqn/kernels.cuh src/ad/api.h src/ad/lib.h src/ad/params.h src/ad/program.h src/nn.cuh src/gpu.h envs/balatro/balatro_abi.h envs/balatro/balatro_core.h envs/balatro/joker_signatures.h envs/balatro/consumable_signatures.h)
+if [[ $target == balatro || $target == --all ]]; then
+    build_gpu "$objdir/codec_balatro.o" "${balatro_codec_deps[@]}"
+    codec_objs+=("$objdir/codec_balatro.o")
+elif [[ -f "$objdir/codec_balatro.o" ]] && ! needs_build "$objdir/codec_balatro.o" "${balatro_codec_deps[@]}"; then
+    codec_objs+=("$objdir/codec_balatro.o")
 fi
 
-optim_deps=(src/optim.cu src/nn.cuh src/normuon.cuh src/gemm.cuh src/gpu.h src/cache.h)
-if needs_build "$objdir/optim.o" "${optim_deps[@]}"; then
-    compile_bg "$objdir/optim.o" "${gpu_cc[@]}" "${extra[@]}" -c src/optim.cu
-fi
-
-ad_gpu_deps=(src/ad/ad_gpu.cu src/ad/program.h src/ad/launch.h src/ad/jit.h src/ad/codegen.h src/ad/compile.h src/ad/autodiff.h src/ad/ir.h src/ad/params.h src/ad/api.h src/gemm.cuh src/gpu.h src/cache.h)
-if needs_build "$objdir/ad_gpu.o" "${ad_gpu_deps[@]}"; then
-    compile_bg "$objdir/ad_gpu.o" "${gpu_cc[@]}" "${extra[@]}" -c src/ad/ad_gpu.cu
-fi
-
-pqn_deps=(src/pqn/kernels.cu src/pqn/kernels.cuh src/pqn/model.h src/ad/api.h src/ad/lib.h src/ad/conv.h src/ad/program.h src/nn.cuh src/normuon.cuh src/gemm.cuh src/gpu.h src/config.h)
-if needs_build "$objdir/pqn_kernels.o" "${pqn_deps[@]}"; then
-    compile_bg "$objdir/pqn_kernels.o" "${gpu_cc[@]}" "${extra[@]}" -c src/pqn/kernels.cu
-fi
-
-balatro_codec_deps=(src/codecs/balatro.cu src/codecs/balatro.h src/pqn/model.h src/pqn/kernels.cuh src/ad/api.h src/ad/lib.h src/ad/params.h src/ad/program.h src/nn.cuh src/gpu.h envs/balatro/balatro_abi.h envs/balatro/balatro_core.h envs/balatro/joker_signatures.h envs/balatro/consumable_signatures.h)
-if needs_build "$objdir/codec_balatro.o" "${balatro_codec_deps[@]}"; then
-    compile_bg "$objdir/codec_balatro.o" "${gpu_cc[@]}" "${extra[@]}" -c src/codecs/balatro.cu
-fi
-
-runner_deps=(src/runner.cu src/runner.h src/codecs/registry.h src/codecs/balatro.h src/pqn/model.h src/pqn/kernels.cuh src/ad/api.h src/ad/lib.h src/ad/conv.h src/ad/program.h src/nn.cuh src/normuon.cuh src/gemm.cuh src/gpu.h src/env.h src/vec.h src/park.h src/config.h)
-if needs_build "$objdir/runner.o" "${runner_deps[@]}"; then
-    compile_bg "$objdir/runner.o" "${gpu_cc[@]}" "${extra[@]}" -c src/runner.cu
-fi
-
-ckpt_deps=(src/ckpt.cpp src/ckpt.h src/runner.h src/pqn/model.h src/pqn/kernels.cuh src/ad/api.h src/ad/program.h src/config.h src/env.h src/gpu.h)
-if needs_build "$objdir/ckpt.o" "${ckpt_deps[@]}"; then
-    compile_bg "$objdir/ckpt.o" "${gpu_cc[@]}" "${extra[@]}" -c src/ckpt.cpp
-fi
-
-ui_deps=(src/ui.cpp src/ui.h src/config.h src/env.h)
-if needs_build "$objdir/ui.o" "${ui_deps[@]}"; then
-    compile_bg "$objdir/ui.o" "${host_cc[@]}" "${extra[@]}" -c src/ui.cpp
-fi
-
-eval_deps=(src/eval.cu src/eval.h src/ui.h src/runner.h src/ckpt.h src/pqn/model.h src/pqn/kernels.cuh src/ad/api.h src/ad/program.h src/env.h src/vec.h src/config.h src/gpu.h)
-if needs_build "$objdir/eval.o" "${eval_deps[@]}"; then
-    compile_bg "$objdir/eval.o" "${gpu_cc[@]}" "${extra[@]}" -c src/eval.cu
-fi
-
-trainer_deps=(src/trainer.cu src/trainer.h src/runner.h src/eval.h src/ckpt.h src/ui.h src/pqn/model.h src/pqn/kernels.cuh src/ad/api.h src/ad/program.h src/env.h src/vec.h src/park.h src/config.h src/gpu.h)
-if needs_build "$objdir/trainer.o" "${trainer_deps[@]}"; then
-    compile_bg "$objdir/trainer.o" "${gpu_cc[@]}" "${extra[@]}" -c src/trainer.cu
-fi
-
-main_deps=(src/main.cpp src/cache.h src/ckpt.h src/config.h src/env.h src/eval.h src/trainer.h src/ui.h src/runner.h src/gpu.h)
-if needs_build "$objdir/main.o" "${main_deps[@]}"; then
-    compile_bg "$objdir/main.o" "${gpu_cc[@]}" "${extra[@]}" -c src/main.cpp
-fi
+build_gpu "$objdir/runner.o" src/runner.cu src/runner.h src/codecs/registry.h src/pqn/model.h src/pqn/kernels.cuh src/ad/api.h src/ad/lib.h src/ad/conv.h src/ad/program.h src/nn.cuh src/normuon.cuh src/gemm.cuh src/gpu.h src/env.h src/vec.h src/park.h src/config.h
+build_gpu "$objdir/ckpt.o" src/ckpt.cpp src/ckpt.h src/runner.h src/pqn/model.h src/pqn/kernels.cuh src/ad/api.h src/ad/program.h src/config.h src/env.h src/gpu.h
+build_host "$objdir/ui.o" src/ui.cpp src/ui.h src/config.h src/env.h
+build_gpu "$objdir/eval.o" src/eval.cu src/eval.h src/ui.h src/runner.h src/ckpt.h src/pqn/model.h src/pqn/kernels.cuh src/ad/api.h src/ad/program.h src/env.h src/vec.h src/config.h src/gpu.h
+build_gpu "$objdir/trainer.o" src/trainer.cu src/trainer.h src/runner.h src/eval.h src/ckpt.h src/ui.h src/pqn/model.h src/pqn/kernels.cuh src/ad/api.h src/ad/program.h src/env.h src/vec.h src/park.h src/config.h src/gpu.h
+build_gpu "$objdir/main.o" src/main.cpp src/cache.h src/ckpt.h src/config.h src/env.h src/eval.h src/trainer.h src/ui.h src/runner.h src/gpu.h
 
 # Build env plugin(s) in parallel too
 default_env=""
@@ -176,15 +170,23 @@ for pid in "${pids[@]}"; do wait "$pid"; done
 # Tiny default-env object so `./roe train` knows the built env while `--env=X` can switch freely
 def_cpp="$objdir/default_env.cpp"
 def_src="const char* roe_default_env = \"$default_env\";"
-if [[ ! -f $def_cpp ]] || [[ $(cat "$def_cpp") != "$def_src" ]]; then
+if [[ ! -f $def_cpp ]] || [[ ! -f $objdir/default_env.o ]] || [[ $(cat "$def_cpp") != "$def_src" ]]; then
     printf '%s\n' "$def_src" > "$def_cpp"
     "${host_cc[@]}" -c "$def_cpp" -o "$objdir/default_env.o"
 fi
 
-objs=("$objdir/ad_host.o" "$objdir/gemm.o" "$objdir/optim.o" "$objdir/ad_gpu.o" "$objdir/pqn_kernels.o"
-      "$objdir/codec_balatro.o" "$objdir/runner.o" "$objdir/ckpt.o" "$objdir/ui.o" "$objdir/eval.o" "$objdir/trainer.o"
+objs=("$objdir/ad_host.o" "${ad_compile_objs[@]}" "$objdir/gemm.o" "$objdir/optim.o" "$objdir/ad_gpu.o" "$objdir/pqn_kernels.o"
+      "$objdir/runner.o" "$objdir/ckpt.o" "$objdir/ui.o" "$objdir/eval.o" "$objdir/trainer.o"
       "$objdir/main.o" "$objdir/default_env.o")
-if needs_build roe "${objs[@]}"; then
+if (( ${#codec_objs[@]} > 0 )); then
+    objs+=("${codec_objs[@]}")
+fi
+link_stamp="build/.link_objs"
+link_key="${objs[*]}"
+if [[ ! -f $link_stamp ]] || [[ $(cat "$link_stamp") != "$link_key" ]]; then
+    printf '%s\n' "$link_key" > "$link_stamp"
+fi
+if needs_build roe "$link_stamp" "${objs[@]}"; then
     "${gpu_link[@]}" "${objs[@]}" -o roe.tmp
     mv roe.tmp roe
 fi

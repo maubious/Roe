@@ -329,5 +329,7 @@ struct GradCheckReport {
     bool ok() const { return coords > 0 && max_rel < tol; }
 };
 GradCheckReport gradcheck(Graph&, Tensor loss, const HostFeed&, GradCheckOpts = {});
+std::string inspect_program(Graph&, Tensor loss, std::vector<Group*> train = {}, std::vector<Tensor> input_grads = {},
+                            int cus = 24, int wmma = 0);
 
 }  // namespace ad

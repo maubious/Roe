@@ -86,6 +86,12 @@ struct Tui {
     void eval_progress(int done, int total);
     void note(const char* fmt, ...);
     void render_frame();
+
+    struct Frame;
+    void render_header(std::string& s, const Frame& f) const;
+    void render_charts(std::string& s, const Frame& f) const;
+    void render_losses(std::string& s, const Frame& f) const;
+    void render_footer(std::string& s, const Frame& f) const;
 };
 
 struct JsonlLogger {

@@ -4,11 +4,11 @@
 #include <unistd.h>
 
 #include <fstream>
-#include <sstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
-#include "ad/codegen.h"
+#include "ad/ir.h"
 #include "cache.h"
 #include "gpu.h"
 
@@ -79,9 +79,7 @@ inline Jit jit_load(const std::string& src) {
     {
         std::ifstream f(path, std::ios::binary);
         if (f) {
-            std::stringstream ss;
-            ss << f.rdbuf();
-            code = ss.str();
+            code.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             hit = true;
         }
     }

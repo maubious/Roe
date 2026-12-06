@@ -19,6 +19,7 @@ using VjpRule = void (*)(VjpCtx&, Tensor* din);
 
 inline uint32_t unbroadcast(GraphImpl& gi, uint32_t d, Shape to, Site s) {
     Shape ds = shp(gi, d);
+    if (same_shape(ds, to)) return d;
     if (ds.rank >= to.rank) {
         int off = ds.rank - to.rank;
         for (int k = ds.rank - 1; k >= 0; k--)
@@ -177,6 +178,10 @@ inline Adjoints backward(GraphImpl& gi, uint32_t loss, const std::vector<uint32_
         };
         return r;
     }();
+    auto add_adj = [&](uint32_t target, uint32_t d, Site s) {
+        uint32_t& a = adj.of[target];
+        a = a == NONE ? d : binary(gi, Op::Add, a, d, s);
+    };
     std::map<uint32_t, std::map<int64_t, uint32_t>> ext_dy;
     for (int64_t k = loss; k >= 0; k--) {
         uint32_t dy = adj.of[k];
@@ -185,7 +190,7 @@ inline Adjoints backward(GraphImpl& gi, uint32_t loss, const std::vector<uint32_
             const ExternCall call = gi.externs[n.i[0]];
             std::vector<Tensor> xs, ys, dys;
             for (uint32_t i : call.inputs) xs.push_back(wrap(gi, i));
-            for (uint32_t j : extern_outputs(gi, (uint32_t)k)) ys.push_back(wrap(gi, j));
+            for (uint32_t j : call.outputs) ys.push_back(wrap(gi, j));
             const std::map<int64_t, uint32_t>& got = ext_dy[(uint32_t)k];
             std::vector<Tensor> dxs;
             {
@@ -209,8 +214,7 @@ inline Adjoints backward(GraphImpl& gi, uint32_t loss, const std::vector<uint32_
                 if (!same_shape(dxs[j].shape(), gi.nodes[i].shape))
                     fail(n.site, "extern %s: adjoint %zu is %s, its input %s", call.op.name.c_str(), j,
                          shape_str(dxs[j].shape()).c_str(), shape_str(gi.nodes[i].shape).c_str());
-                uint32_t& a = adj.of[i];
-                a = a == NONE ? dxs[j].id_ : binary(gi, Op::Add, a, dxs[j].id_, n.site);
+                add_adj(i, dxs[j].id_, n.site);
             }
             continue;
         }
@@ -240,9 +244,7 @@ inline Adjoints backward(GraphImpl& gi, uint32_t loss, const std::vector<uint32_
         }
         for (int j = 0; j < 3; j++) {
             if (!c.wants(j) || !din[j].g_) continue;
-            uint32_t d = unbroadcast(gi, din[j].id_, gi.nodes[n.in[j]].shape, n.site);
-            uint32_t& a = adj.of[n.in[j]];
-            a = a == NONE ? d : binary(gi, Op::Add, a, d, n.site);
+            add_adj(n.in[j], unbroadcast(gi, din[j].id_, gi.nodes[n.in[j]].shape, n.site), n.site);
         }
     }
     return adj;

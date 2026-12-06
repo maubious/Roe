@@ -15,6 +15,22 @@
 #include "eval.h"
 #include "ui.h"
 
+static void eval_d2h(void* dst, const void* src, size_t bytes) {
+    GPU_CHECK(gpuMemcpy(dst, src, bytes, gpuMemcpyDeviceToHost));
+}
+
+static void print_eval_quantiles(const char* label, std::vector<double>& v) {
+    std::sort(v.begin(), v.end());
+    auto q = [&](double p) { return v[(size_t)(p * (v.size() - 1))]; };
+    printf("roe | eval %-6s min %.0f p10 %.0f p25 %.0f p50 %.0f p75 %.0f p90 %.0f max %.0f\n", label, v.front(),
+           q(0.1), q(0.25), q(0.5), q(0.75), q(0.9), v.back());
+}
+
+static void eval_reset_vec(PinnedVec* pv, const EnvPlugin* ep, int n) {
+    for (int i = 0; i < n; i++) ep->reset(pv->vec.envs, i);
+    vec_pack_obs(&pv->vec);
+}
+
 static double eval_now_sec() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -66,8 +82,7 @@ EvalResult evaluate(const EvalCtx& ctx, const Config* c) {
     GemmLane* roll_lane = gemm_lane(LANE_ROLL);
     PinnedVec pv;
     pinned_vec_create(&pv, ep, c, n, cfg_int(c, "vec.num_threads"), ctx.seed * 7777u + 99u);
-    for (int i = 0; i < n; i++) ep->reset(pv.vec.envs, i);
-    vec_pack_obs(&pv.vec);
+    eval_reset_vec(&pv, ep, n);
 
     PolicyRunner runner;
     policy_runner_create(&runner, m, *m->pm, m->bn_run, ctx.norm, ctx.normalize_obs, ctx.obs_clip, n, roll_lane, st,
@@ -106,7 +121,7 @@ EvalResult evaluate(const EvalCtx& ctx, const Config* c) {
 
         if (la_H > 0) {
             int A = m->A, B = n * la_P, C = std::min(la_C, la_H);
-            GPU_CHECK(gpuMemcpy(la_qroot.data(), runner.qp->q, sizeof(float) * (long)n * A, gpuMemcpyDeviceToHost));
+            eval_d2h(la_qroot.data(), runner.qp->q, sizeof(float) * (long)n * A);
             for (int i = 0; i < n; i++) {
                 const float* qr = la_qroot.data() + (long)i * A;
                 unsigned long long used = 0ull;
@@ -166,10 +181,9 @@ EvalResult evaluate(const EvalCtx& ctx, const Config* c) {
         }
 
         if (dump) {
-            GPU_CHECK(gpuMemcpy(q_host.data(), runner.qp->q, sizeof(float) * (long)n * m->A, gpuMemcpyDeviceToHost));
-            if (runner.qp->v) GPU_CHECK(gpuMemcpy(v_host.data(), runner.qp->v, sizeof(float) * n, gpuMemcpyDeviceToHost));
-            if (runner.qp->ht)
-                GPU_CHECK(gpuMemcpy(h_host.data(), runner.qp->ht, sizeof(float) * (long)n * m->A, gpuMemcpyDeviceToHost));
+            eval_d2h(q_host.data(), runner.qp->q, sizeof(float) * (long)n * m->A);
+            if (runner.qp->v) eval_d2h(v_host.data(), runner.qp->v, sizeof(float) * n);
+            if (runner.qp->ht) eval_d2h(h_host.data(), runner.qp->ht, sizeof(float) * (long)n * m->A);
             for (int i = 0; i < n; i++) {
                 if (done_once[i]) continue;
                 ep->diag_read(pv.vec.envs, i, diag_buf.data() + (long)i * ep->diag_n);
@@ -213,13 +227,8 @@ EvalResult evaluate(const EvalCtx& ctx, const Config* c) {
         sc.reserve(finished), ln.reserve(finished);
         for (int i = 0; i < n; i++)
             if (done_once[i]) sc.push_back(first[i].score), ln.push_back(first[i].episode_length);
-        std::sort(sc.begin(), sc.end());
-        std::sort(ln.begin(), ln.end());
-        auto q = [&](const std::vector<double>& v, double p) { return v[(size_t)(p * (v.size() - 1))]; };
-        printf("roe | eval score  min %.0f p10 %.0f p25 %.0f p50 %.0f p75 %.0f p90 %.0f max %.0f\n", sc.front(),
-               q(sc, 0.1), q(sc, 0.25), q(sc, 0.5), q(sc, 0.75), q(sc, 0.9), sc.back());
-        printf("roe | eval length min %.0f p10 %.0f p25 %.0f p50 %.0f p75 %.0f p90 %.0f max %.0f\n", ln.front(),
-               q(ln, 0.1), q(ln, 0.25), q(ln, 0.5), q(ln, 0.75), q(ln, 0.9), ln.back());
+        print_eval_quantiles("score", sc);
+        print_eval_quantiles("length", ln);
     }
     EpisodeLog all = {};
     for (int i = 0; i < n; i++)
@@ -245,6 +254,266 @@ EvalResult evaluate(const EvalCtx& ctx, const Config* c) {
     return r;
 }
 
+EvalResult run_eval_render(const EvalCtx& ctx, const Config* c) {
+    const EnvPlugin* ep = ctx.env;
+    const Model* m = ctx.model;
+    int greedy = cfg_int(c, "eval.greedy");
+    PinnedVec pv;
+    pinned_vec_create(&pv, ep, c, 1, 1, ctx.seed * 7777u + 99u);
+    eval_reset_vec(&pv, ep, 1);
+    PolicyRunner runner;
+    policy_runner_create(&runner, m, *m->pm, m->bn_run, ctx.norm, ctx.normalize_obs, ctx.obs_clip, 1,
+                         gemm_lane(LANE_ROLL), ctx.st_roll);
+    ep->render_init();
+    int fps = ep->render_fps;
+    ep->set_target_fps(fps);
+    bool paused = false;
+    int last_act = -1, step = 0, ep_num = 0;
+    float last_rew = 0.0f;
+    EpisodeLog prev_log = ep->read_log(pv.vec.envs, 0);
+    assert(ctx.eps_max >= 0.0f && ctx.eps_max <= 1.0f);
+    assert(ctx.eps_ratio > 0.0f && ctx.eps_ratio <= 1.0f);
+    float eval_eps = greedy ? 0.0f : ctx.eps_max * ctx.eps_ratio;
+
+    auto step_render = [&](uint32_t act_step) {
+        policy_runner_act(&runner, pv.obs_act, 1, ctx.seed ^ 0xE7A1u, act_step, eval_eps, pv.actions, false, pv.mask);
+        GPU_CHECK(gpuStreamSynchronize(ctx.st_roll));
+        vec_step(&pv.vec);
+        vec_wait(&pv.vec);
+        last_act = pv.actions[0];
+        last_rew = pv.rewards[0];
+        policy_runner_reset_states(&runner, pv.dones, pv.truncs);
+        EpisodeLog cur_log = ep->read_log(pv.vec.envs, 0);
+        if (cur_log.n > prev_log.n) {
+            EpisodeLog delta = cur_log;
+            episode_log_add(&delta, &prev_log, -1);
+            prev_log = cur_log;
+            ep_num++;
+            printf("roe | render ep %d | score %.2f return %.2f length %.0f\n", ep_num, episode_log_score(&delta),
+                   delta.episode_return, delta.episode_length);
+            fflush(stdout);
+        }
+    };
+    auto reset_render = [&]() {
+        if (!ep->key_pressed(ROE_KEY_R)) return;
+        ep->reset(pv.vec.envs, 0);
+        vec_pack_obs(&pv.vec);
+        if (m->gru)
+            GPU_CHECK(gpuMemsetAsync(runner.h, 0, sizeof(float) * (long)m->gru * m->gru_width, ctx.st_roll));
+        last_act = -1;
+        last_rew = 0.0f;
+    };
+
+    while (!ep->window_should_close()) {
+        if (ep->render_busy) {
+            reset_render();
+            if (step > 0 && !ep->render_busy(pv.vec.envs, 0)) step_render((uint32_t)(step++ - 1));
+            else if (step == 0) step = 1;
+            ep->render(pv.vec.envs, 0, last_act, last_rew, ep_num + 1, "EVAL POLICY");
+        } else {
+            if (ep->key_pressed(ROE_KEY_SPACE)) paused = !paused;
+            if (ep->key_pressed(ROE_KEY_RIGHT_BRACKET) && fps < 120) {
+                fps = std::min(120, fps * 2);
+                ep->set_target_fps(fps);
+            }
+            if (ep->key_pressed(ROE_KEY_LEFT_BRACKET) && fps > 1) {
+                fps = std::max(1, fps / 2);
+                ep->set_target_fps(fps);
+            }
+            reset_render();
+            if (!paused || ep->key_pressed(ROE_KEY_PERIOD)) step_render((uint32_t)step++);
+            char sub[64];
+            snprintf(sub, sizeof(sub), "EVAL POLICY | %d FPS%s", fps, paused ? " [PAUSED]" : "");
+            ep->render(pv.vec.envs, 0, last_act, last_rew, ep_num + 1, sub);
+        }
+    }
+    ep->render_close();
+    EvalResult ev = {0, 0, 0, 0, 0};
+    EpisodeLog fin = ep->read_log(pv.vec.envs, 0);
+    if (fin.n > 0) {
+        ev.episodes = (int)fin.n;
+        ev.score = episode_log_score(&fin);
+        ev.ret = fin.episode_return / ev.episodes;
+        ev.len = fin.episode_length / ev.episodes;
+    }
+    pinned_vec_destroy(&pv);
+    policy_runner_destroy(&runner);
+    return ev;
+}
+
+void run_eval_probe(const EvalCtx& ctx, const Config* c) {
+    const EnvPlugin* ep = ctx.env;
+    const Model* m = ctx.model;
+    assert(!m->obs_raw && m->action_dim == 1 && m->mask_bytes == 0);
+    int P = cfg_int(c, "eval.probe"), Hs = cfg_int(c, "eval.probe_steps"), R = cfg_int(c, "eval.probe_futures");
+    int nth = cfg_int(c, "vec.num_threads");
+    assert(nth >= 1);
+    if (R < 1) {
+        fprintf(stderr, "eval.probe_futures >= 1 required\n");
+        exit(1);
+    }
+    auto par = [nth](int count, const auto& fn) {
+        std::vector<std::thread> ts;
+        for (int k = 0; k < nth; k++)
+            ts.emplace_back([&, k] {
+                for (int b = (int)((long)count * k / nth); b < (int)((long)count * (k + 1) / nth); b++) fn(b);
+            });
+        for (auto& t : ts) t.join();
+    };
+
+    const char* out_path = cfg_str(c, "eval.probe_out");
+    int n = cfg_int(c, "eval.num_envs"), A = m->A, D = m->D, L = m->gru, HD = m->gru_width;
+    float g = ctx.gamma;
+    GemmLane* roll_lane = gemm_lane(LANE_ROLL);
+
+    PinnedVec pv;
+    pinned_vec_create(&pv, ep, c, n, nth, ctx.seed * 7777u + 12345u);
+    eval_reset_vec(&pv, ep, n);
+
+    PolicyRunner sampler;
+    policy_runner_create(&sampler, m, *m->pm, m->bn_run, ctx.norm, ctx.normalize_obs, ctx.obs_clip, n, roll_lane,
+                         ctx.st_roll);
+    void* snap_envs = ep->alloc_envs(P);
+    long hrow = (long)L * HD;
+    std::vector<float> snap_q((size_t)P * A), snap_h((size_t)P * (hrow ? hrow : 1));
+    std::vector<float> q_host((size_t)std::max(n, std::min(P, 512) * A * R) * A);
+    std::vector<float> h_host((size_t)L * n * HD + 1);
+
+    int got = 0;
+    for (int step = 0; step < 200000 && got < P; step++) {
+        policy_runner_act(&sampler, pv.obs, n, 1u, (uint32_t)step, 0.0f, pv.actions, true);
+        GPU_CHECK(gpuStreamSynchronize(ctx.st_roll));
+        eval_d2h(q_host.data(), sampler.qp->q, sizeof(float) * (long)n * A);
+        if (L) eval_d2h(h_host.data(), sampler.h, sizeof(float) * (long)L * n * HD);
+        for (int i = 0; i < n && got < P; i++) {
+            uint32_t r = pcg_hash_host((uint32_t)step * 1000003u + (uint32_t)i);
+            if (step < 20 || r % 200u != 0) continue;
+            ep->copy_env(snap_envs, got, pv.vec.envs, i);
+            memcpy(snap_q.data() + (long)got * A, q_host.data() + (long)i * A, sizeof(float) * A);
+            for (int l = 0; l < L; l++)
+                memcpy(snap_h.data() + (long)got * hrow + (long)l * HD, h_host.data() + ((long)l * n + i) * HD,
+                       sizeof(float) * HD);
+            got++;
+        }
+        vec_step(&pv.vec);
+        vec_wait(&pv.vec);
+        policy_runner_reset_states(&sampler, pv.dones, pv.truncs);
+    }
+    pinned_vec_destroy(&pv);
+    policy_runner_destroy(&sampler);
+
+    int Pc = std::min(got, 512), B = Pc * A * R;
+    PolicyRunner brancher;
+    policy_runner_create(&brancher, m, *m->pm, m->bn_run, ctx.norm, ctx.normalize_obs, ctx.obs_clip, B, roll_lane,
+                         ctx.st_roll);
+    void* be = ep->alloc_envs(B);
+    float* bobs;
+    int* bact;
+    GPU_CHECK(gpuHostAlloc((void**)&bobs, sizeof(float) * (long)B * D));
+    GPU_CHECK(gpuHostAlloc((void**)&bact, sizeof(int) * B));
+    std::vector<float> brew(B), r0(B), look(B), hb((size_t)L * B * HD + 1);
+    std::vector<unsigned char> bdone(B), btrunc(B), d0(B);
+    std::vector<double> G(B), disc(B);
+    std::vector<char> alive(B);
+
+    FILE* f = fopen(out_path, "w");
+    fprintf(f, "state,act,rep,q,look,mc,mc_avg,r0,d0,trunc_left\n");
+    for (int p0 = 0; p0 < got; p0 += Pc) {
+        int Bc = std::min(Pc, got - p0) * A * R;
+        for (int b = 0; b < Bc; b++) {
+            int p = p0 + b / (R * A), a = (b / R) % A, rep = b % R;
+            ep->copy_env(be, b, snap_envs, p);
+            if (rep) {
+                uint32_t key =
+                    pcg_hash_host(ctx.seed ^ ((uint32_t)p * 0x9E3779B9u + (uint32_t)rep * 0x85EBCA6Bu + 0x7F4A7C15u));
+                ep->reseed_noise(be, b, key);
+            }
+            EnvIO io = {bobs + (long)b * D, bact + b, &brew[b], &bdone[b], &btrunc[b], NULL};
+            ep->bind_io(be, b, io);
+            bact[b] = a;
+            for (int l = 0; l < L; l++)
+                memcpy(hb.data() + ((long)l * B + b) * HD, snap_h.data() + (long)p * hrow + (long)l * HD,
+                       sizeof(float) * HD);
+        }
+        if (L) GPU_CHECK(gpuMemcpy(brancher.h, hb.data(), sizeof(float) * (long)L * B * HD, gpuMemcpyHostToDevice));
+        par(Bc, [&](int b) {
+            ep->step_range(be, b, b + 1, NULL, 0);
+            r0[b] = brew[b], d0[b] = bdone[b] || btrunc[b];
+            G[b] = brew[b], disc[b] = g, alive[b] = !d0[b], look[b] = brew[b];
+        });
+        for (int k = 1; k <= Hs; k++) {
+            policy_runner_act(&brancher, bobs, Bc, 1u, (uint32_t)k, 0.0f, bact, true);
+            GPU_CHECK(gpuStreamSynchronize(ctx.st_roll));
+            eval_d2h(q_host.data(), brancher.qp->q, sizeof(float) * (long)Bc * A);
+            par(Bc, [&](int b) {
+                if (k == 1 && !d0[b]) {
+                    float mx = q_host[(long)b * A];
+                    for (int a = 1; a < A; a++) mx = fmaxf(mx, q_host[(long)b * A + a]);
+                    look[b] = r0[b] + g * mx;
+                }
+                if (!alive[b]) return;
+                ep->step_range(be, b, b + 1, NULL, 0);
+                G[b] += disc[b] * brew[b];
+                disc[b] *= g;
+                if (bdone[b] || btrunc[b]) alive[b] = 0;
+            });
+            int nalive = 0;
+            for (int b = 0; b < Bc; b++) nalive += alive[b];
+            if (!nalive) break;
+        }
+        for (int b = 0; b < Bc; b++) {
+            int p = p0 + b / (R * A), a = (b / R) % A, rep = b % R;
+            double avg = 0;
+            for (int k = 0; k < R; k++) avg += G[b - rep + k] / R;
+            fprintf(f, "%d,%d,%d,%.5g,%.5g,%.5g,%.5g,%.4g,%d,%d\n", p, a, rep, snap_q[(long)p * A + a], look[b], G[b],
+                    avg, r0[b], d0[b], (int)alive[b]);
+        }
+    }
+    fclose(f);
+    printf("roe | probe %d states x %d actions x %d futures -> %s\n", got, A, R, out_path);
+    ep->free_envs(snap_envs, P);
+    ep->free_envs(be, B);
+    GPU_CHECK(gpuFreeHost(bobs));
+    GPU_CHECK(gpuFreeHost(bact));
+    policy_runner_destroy(&brancher);
+}
+
+void run_eval_score(const EvalCtx& ctx, const Config* c) {
+    const char* sobs = cfg_str(c, "eval.score_obs");
+    const char* sout = cfg_str(c, "eval.score_out");
+    if (strcmp(sobs, "none") == 0 || strcmp(sout, "none") == 0) return;
+    const Model* m = ctx.model;
+    assert(!m->gru && !m->obs_raw && m->action_dim == 1 && m->mask_bytes == 0);
+    FILE* fi = fopen(sobs, "rb");
+    assert(fi != NULL);
+    fseek(fi, 0, SEEK_END);
+    long bytes = ftell(fi);
+    fseek(fi, 0, SEEK_SET);
+    long R = bytes / (long)(sizeof(float) * m->D);
+    assert(R > 0 && bytes == R * (long)(sizeof(float) * m->D));
+    std::vector<float> hraw((size_t)R * m->D), hq((size_t)R * m->A);
+    assert((long)fread(hraw.data(), sizeof(float), (size_t)R * m->D, fi) == R * m->D);
+    fclose(fi);
+    int B = 4096;
+    PolicyRunner scorer;
+    policy_runner_create(&scorer, m, *m->pm, m->bn_run, ctx.norm, ctx.normalize_obs, ctx.obs_clip, B,
+                         gemm_lane(LANE_ROLL), ctx.st_roll);
+    for (long off = 0; off < R; off += B) {
+        int nr = (int)std::min((long)B, R - off);
+        const float* dq = policy_runner_q(&scorer, hraw.data() + off * m->D, nr, true);
+        GPU_CHECK(
+            gpuMemcpyAsync(hq.data() + off * m->A, dq, sizeof(float) * (long)nr * m->A, gpuMemcpyDeviceToHost,
+                           ctx.st_roll));
+        GPU_CHECK(gpuStreamSynchronize(ctx.st_roll));
+    }
+    policy_runner_destroy(&scorer);
+    FILE* fo = fopen(sout, "wb");
+    assert(fo != NULL);
+    assert((long)fwrite(hq.data(), sizeof(float), (size_t)R * m->A, fo) == R * m->A);
+    fclose(fo);
+    printf("roe | scored %ld panel states -> %s\n", R, sout);
+}
+
 int run_eval(const EnvPlugin* ep, Config* c) {
     const char* load = cfg_str(c, "base.load");
     if (strcmp(load, "none") == 0) {
@@ -268,104 +537,13 @@ int run_eval(const EnvPlugin* ep, Config* c) {
     int normalize_obs = cfg_int(c, "train.normalize_obs");
     ckpt_load(load, ep, &model, &norm, normalize_obs, st_roll);
 
-    EvalCtx ctx{ep,
-                &model,
-                &norm,
-                normalize_obs,
-                cfg_float(c, "train.obs_clip"),
-                cfg_float(c, "train.gamma"),
-                cfg_float(c, "train.reward_clip"),
-                cfg_float(c, "train.reward_scale"),
-                cfg_float(c, "pqn.eps_max"),
-                cfg_float(c, "pqn.eps_ratio"),
-                seed,
-                st_roll};
+    EvalCtx ctx{ep, &model, &norm, normalize_obs, cfg_float(c, "train.obs_clip"), cfg_float(c, "train.gamma"),
+                cfg_float(c, "train.reward_clip"), cfg_float(c, "train.reward_scale"),
+                cfg_float(c, "pqn.eps_max"), cfg_float(c, "pqn.eps_ratio"), seed, st_roll};
 
     EvalResult ev = {0, 0, 0, 0, 0};
     if (render) {
-        int greedy = cfg_int(c, "eval.greedy");
-        PinnedVec pv;
-        pinned_vec_create(&pv, ep, c, 1, 1, seed * 7777u + 99u);
-        ep->reset(pv.vec.envs, 0);
-        vec_pack_obs(&pv.vec);
-        PolicyRunner runner;
-        policy_runner_create(&runner, &model, *model.pm, model.bn_run, &norm, normalize_obs, ctx.obs_clip, 1,
-                             gemm_lane(LANE_ROLL), st_roll);
-        ep->render_init();
-        int fps = ep->render_fps;
-        ep->set_target_fps(fps);
-        bool paused = false;
-        int last_act = -1, step = 0, ep_num = 0;
-        float last_rew = 0.0f;
-        EpisodeLog prev_log = ep->read_log(pv.vec.envs, 0);
-        assert(ctx.eps_max >= 0.0f && ctx.eps_max <= 1.0f);
-        assert(ctx.eps_ratio > 0.0f && ctx.eps_ratio <= 1.0f);
-        float eval_eps = greedy ? 0.0f : ctx.eps_max * ctx.eps_ratio;
-        auto step_render = [&](uint32_t act_step) {
-            policy_runner_act(&runner, pv.obs_act, 1, seed ^ 0xE7A1u, act_step, eval_eps, pv.actions, false, pv.mask);
-            GPU_CHECK(gpuStreamSynchronize(st_roll));
-            vec_step(&pv.vec);
-            vec_wait(&pv.vec);
-            last_act = pv.actions[0];
-            last_rew = pv.rewards[0];
-            policy_runner_reset_states(&runner, pv.dones, pv.truncs);
-            EpisodeLog cur_log = ep->read_log(pv.vec.envs, 0);
-            if (cur_log.n > prev_log.n) {
-                EpisodeLog delta = cur_log;
-                episode_log_add(&delta, &prev_log, -1);
-                prev_log = cur_log;
-                ep_num++;
-                printf("roe | render ep %d | score %.2f return %.2f length %.0f\n", ep_num,
-                       episode_log_score(&delta), delta.episode_return, delta.episode_length);
-                fflush(stdout);
-            }
-        };
-        auto reset_render = [&]() {
-            if (!ep->key_pressed(ROE_KEY_R)) return;
-            ep->reset(pv.vec.envs, 0);
-            vec_pack_obs(&pv.vec);
-            if (model.gru)
-                GPU_CHECK(gpuMemsetAsync(runner.h, 0, sizeof(float) * (long)model.gru * model.gru_width, st_roll));
-            last_act = -1;
-            last_rew = 0.0f;
-        };
-        while (!ep->window_should_close()) {
-            if (ep->render_busy) {
-                reset_render();
-                if (step > 0 && !ep->render_busy(pv.vec.envs, 0)) {
-                    step_render((uint32_t)(step - 1));
-                    step++;
-                } else if (step == 0) {
-                    step = 1;
-                }
-                ep->render(pv.vec.envs, 0, last_act, last_rew, ep_num + 1, "EVAL POLICY");
-            } else {
-                if (ep->key_pressed(ROE_KEY_SPACE)) paused = !paused;
-                if (ep->key_pressed(ROE_KEY_RIGHT_BRACKET) && fps < 120) {
-                    fps = fps * 2 > 120 ? 120 : fps * 2;
-                    ep->set_target_fps(fps);
-                }
-                if (ep->key_pressed(ROE_KEY_LEFT_BRACKET) && fps > 1) {
-                    fps = fps / 2 < 1 ? 1 : fps / 2;
-                    ep->set_target_fps(fps);
-                }
-                reset_render();
-                if (!paused || ep->key_pressed(ROE_KEY_PERIOD)) step_render((uint32_t)step++);
-                char sub[64];
-                snprintf(sub, sizeof(sub), "EVAL POLICY | %d FPS%s", fps, paused ? " [PAUSED]" : "");
-                ep->render(pv.vec.envs, 0, last_act, last_rew, ep_num + 1, sub);
-            }
-        }
-        ep->render_close();
-        EpisodeLog fin = ep->read_log(pv.vec.envs, 0);
-        if (fin.n > 0) {
-            ev.episodes = (int)fin.n;
-            ev.score = episode_log_score(&fin);
-            ev.ret = fin.episode_return / ev.episodes;
-            ev.len = fin.episode_length / ev.episodes;
-        }
-        pinned_vec_destroy(&pv);
-        policy_runner_destroy(&runner);
+        ev = run_eval_render(ctx, c);
     } else {
         if (cfg_int(c, "eval.num_envs") > 0) {
             double te = eval_now_sec();
@@ -373,176 +551,8 @@ int run_eval(const EnvPlugin* ep, Config* c) {
             printf("roe | eval %d episodes (%d unfinished) score %.2f return %.2f length %.0f (%.2fs)\n", ev.episodes,
                    ev.unfinished, ev.score, ev.ret, ev.len, eval_now_sec() - te);
         }
-        if (cfg_int(c, "eval.probe") > 0) {
-            assert(!model.obs_raw && model.action_dim == 1 && model.mask_bytes == 0);
-            int P = cfg_int(c, "eval.probe"), Hs = cfg_int(c, "eval.probe_steps"), R = cfg_int(c, "eval.probe_futures");
-            int nth = cfg_int(c, "vec.num_threads");
-            assert(nth >= 1);
-            if (R < 1) {
-                fprintf(stderr, "eval.probe_futures >= 1 required\n");
-                exit(1);
-            }
-            auto par = [nth](int n, const auto& fn) {
-                std::vector<std::thread> ts;
-                for (int k = 0; k < nth; k++)
-                    ts.emplace_back([&, k] {
-                        for (int b = (int)((long)n * k / nth); b < (int)((long)n * (k + 1) / nth); b++) fn(b);
-                    });
-                for (auto& t : ts) t.join();
-            };
-
-            const char* out_path = cfg_str(c, "eval.probe_out");
-            int n = cfg_int(c, "eval.num_envs"), A = model.A, D = model.D, L = model.gru, HD = model.gru_width;
-            float g = ctx.gamma;
-            GemmLane* roll_lane = gemm_lane(LANE_ROLL);
-
-            PinnedVec pv;
-            pinned_vec_create(&pv, ep, c, n, nth, ctx.seed * 7777u + 12345u);
-            for (int i = 0; i < n; i++) ep->reset(pv.vec.envs, i);
-            vec_pack_obs(&pv.vec);
-
-            PolicyRunner sampler;
-            policy_runner_create(&sampler, &model, *model.pm, model.bn_run, &norm, normalize_obs, ctx.obs_clip, n,
-                                 roll_lane, st_roll);
-            void* snap_envs = ep->alloc_envs(P);
-            long hrow = (long)L * HD;
-            std::vector<float> snap_q((size_t)P * A), snap_h((size_t)P * (hrow ? hrow : 1));
-            std::vector<float> q_host((size_t)std::max(n, std::min(P, 512) * A * R) * A);
-            std::vector<float> h_host((size_t)L * n * HD + 1);
-
-            int got = 0;
-            for (int step = 0; got < P && step < 200000; step++) {
-                policy_runner_act(&sampler, pv.obs, n, 1u, (uint32_t)step, 0.0f, pv.actions, true);
-                GPU_CHECK(gpuStreamSynchronize(st_roll));
-                GPU_CHECK(gpuMemcpy(q_host.data(), sampler.qp->q, sizeof(float) * (long)n * A, gpuMemcpyDeviceToHost));
-                if (L)
-                    GPU_CHECK(gpuMemcpy(h_host.data(), sampler.h, sizeof(float) * (long)L * n * HD, gpuMemcpyDeviceToHost));
-                for (int i = 0; i < n && got < P; i++) {
-                    uint32_t r = pcg_hash_host((uint32_t)step * 1000003u + (uint32_t)i);
-                    if (step < 20 || r % 200u != 0) continue;
-                    ep->copy_env(snap_envs, got, pv.vec.envs, i);
-                    memcpy(snap_q.data() + (long)got * A, q_host.data() + (long)i * A, sizeof(float) * A);
-                    for (int l = 0; l < L; l++)
-                        memcpy(snap_h.data() + (long)got * hrow + (long)l * HD, h_host.data() + ((long)l * n + i) * HD,
-                               sizeof(float) * HD);
-                    got++;
-                }
-                vec_step(&pv.vec);
-                vec_wait(&pv.vec);
-                policy_runner_reset_states(&sampler, pv.dones, pv.truncs);
-            }
-            pinned_vec_destroy(&pv);
-            policy_runner_destroy(&sampler);
-
-            int Pc = std::min(got, 512), B = Pc * A * R;
-            PolicyRunner brancher;
-            policy_runner_create(&brancher, &model, *model.pm, model.bn_run, &norm, normalize_obs, ctx.obs_clip, B,
-                                 roll_lane, st_roll);
-            void* be = ep->alloc_envs(B);
-            float* bobs;
-            int* bact;
-            GPU_CHECK(gpuHostAlloc((void**)&bobs, sizeof(float) * (long)B * D));
-            GPU_CHECK(gpuHostAlloc((void**)&bact, sizeof(int) * B));
-            std::vector<float> brew(B), r0(B), look(B), hb((size_t)L * B * HD + 1);
-            std::vector<unsigned char> bdone(B), btrunc(B), d0(B);
-            std::vector<double> G(B), disc(B);
-            std::vector<char> alive(B);
-
-            FILE* f = fopen(out_path, "w");
-            fprintf(f, "state,act,rep,q,look,mc,mc_avg,r0,d0,trunc_left\n");
-            for (int p0 = 0; p0 < got; p0 += Pc) {
-                int Bc = std::min(Pc, got - p0) * A * R;
-                for (int b = 0; b < Bc; b++) {
-                    int p = p0 + b / (R * A), a = (b / R) % A, rep = b % R;
-                    ep->copy_env(be, b, snap_envs, p);
-                    if (rep) {
-                        uint32_t key = pcg_hash_host(
-                            ctx.seed ^ ((uint32_t)p * 0x9E3779B9u + (uint32_t)rep * 0x85EBCA6Bu + 0x7F4A7C15u));
-                        ep->reseed_noise(be, b, key);
-                    }
-                    EnvIO io = {bobs + (long)b * D, bact + b, &brew[b], &bdone[b], &btrunc[b]};
-                    ep->bind_io(be, b, io);
-                    bact[b] = a;
-                    for (int l = 0; l < L; l++)
-                        memcpy(hb.data() + ((long)l * B + b) * HD, snap_h.data() + (long)p * hrow + (long)l * HD,
-                               sizeof(float) * HD);
-                }
-                if (L)
-                    GPU_CHECK(gpuMemcpy(brancher.h, hb.data(), sizeof(float) * (long)L * B * HD, gpuMemcpyHostToDevice));
-                par(Bc, [&](int b) {
-                    ep->step_range(be, b, b + 1, NULL, 0);
-                    r0[b] = brew[b], d0[b] = bdone[b] || btrunc[b];
-                    G[b] = brew[b], disc[b] = g, alive[b] = !d0[b], look[b] = brew[b];
-                });
-                for (int k = 1; k <= Hs; k++) {
-                    policy_runner_act(&brancher, bobs, Bc, 1u, (uint32_t)k, 0.0f, bact, true);
-                    GPU_CHECK(gpuStreamSynchronize(st_roll));
-                    GPU_CHECK(gpuMemcpy(q_host.data(), brancher.qp->q, sizeof(float) * (long)Bc * A,
-                                        gpuMemcpyDeviceToHost));
-                    par(Bc, [&](int b) {
-                        if (k == 1 && !d0[b]) {
-                            float mx = q_host[(long)b * A];
-                            for (int a = 1; a < A; a++) mx = fmaxf(mx, q_host[(long)b * A + a]);
-                            look[b] = r0[b] + g * mx;
-                        }
-                        if (!alive[b]) return;
-                        ep->step_range(be, b, b + 1, NULL, 0);
-                        G[b] += disc[b] * brew[b];
-                        disc[b] *= g;
-                        if (bdone[b] || btrunc[b]) alive[b] = 0;
-                    });
-                    int nalive = 0;
-                    for (int b = 0; b < Bc; b++) nalive += alive[b];
-                    if (!nalive) break;
-                }
-                for (int b = 0; b < Bc; b++) {
-                    int p = p0 + b / (R * A), a = (b / R) % A, rep = b % R;
-                    double avg = 0;
-                    for (int k = 0; k < R; k++) avg += G[b - rep + k] / R;
-                    fprintf(f, "%d,%d,%d,%.5g,%.5g,%.5g,%.5g,%.4g,%d,%d\n", p, a, rep, snap_q[(long)p * A + a], look[b],
-                            G[b], avg, r0[b], d0[b], (int)alive[b]);
-                }
-            }
-            fclose(f);
-            printf("roe | probe %d states x %d actions x %d futures -> %s\n", got, A, R, out_path);
-            ep->free_envs(snap_envs, P);
-            ep->free_envs(be, B);
-            GPU_CHECK(gpuFreeHost(bobs));
-            GPU_CHECK(gpuFreeHost(bact));
-            policy_runner_destroy(&brancher);
-        }
-        const char* sobs = cfg_str(c, "eval.score_obs");
-        const char* sout = cfg_str(c, "eval.score_out");
-        if (strcmp(sobs, "none") != 0 && strcmp(sout, "none") != 0) {
-            assert(!model.gru && !model.obs_raw && model.action_dim == 1 && model.mask_bytes == 0);
-            FILE* fi = fopen(sobs, "rb");
-            assert(fi != NULL);
-            fseek(fi, 0, SEEK_END);
-            long bytes = ftell(fi);
-            fseek(fi, 0, SEEK_SET);
-            long R = bytes / (long)(sizeof(float) * model.D);
-            assert(R > 0 && bytes == R * (long)(sizeof(float) * model.D));
-            std::vector<float> hraw((size_t)R * model.D), hq((size_t)R * model.A);
-            assert((long)fread(hraw.data(), sizeof(float), (size_t)R * model.D, fi) == R * model.D);
-            fclose(fi);
-            int B = 4096;
-            PolicyRunner scorer;
-            policy_runner_create(&scorer, &model, *model.pm, model.bn_run, &norm, normalize_obs, ctx.obs_clip, B,
-                                 gemm_lane(LANE_ROLL), st_roll);
-            for (long off = 0; off < R; off += B) {
-                int nr = (int)std::min((long)B, R - off);
-                const float* dq = policy_runner_q(&scorer, hraw.data() + off * model.D, nr, true);
-                GPU_CHECK(gpuMemcpyAsync(hq.data() + off * model.A, dq, sizeof(float) * (long)nr * model.A,
-                                         gpuMemcpyDeviceToHost, st_roll));
-                GPU_CHECK(gpuStreamSynchronize(st_roll));
-            }
-            policy_runner_destroy(&scorer);
-            FILE* fo = fopen(sout, "wb");
-            assert(fo != NULL);
-            assert((long)fwrite(hq.data(), sizeof(float), (size_t)R * model.A, fo) == R * model.A);
-            fclose(fo);
-            printf("roe | scored %ld panel states -> %s\n", R, sout);
-        }
+        if (cfg_int(c, "eval.probe") > 0) run_eval_probe(ctx, c);
+        run_eval_score(ctx, c);
     }
 
     printf("RESULT eval_score=%.3f eval_episodes=%d eval_unfinished=%d\n", ev.score, ev.episodes, ev.unfinished);

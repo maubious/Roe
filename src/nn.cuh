@@ -18,17 +18,13 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ uint32_t pcg_hash(uint32_t v) {
+__host__ __device__ __forceinline__ uint32_t pcg_hash(uint32_t v) {
     uint32_t state = v * 747796405u + 2891336453u;
     uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
     return (word >> 22u) ^ word;
 }
 
-static inline uint32_t pcg_hash_host(uint32_t v) {
-    uint32_t state = v * 747796405u + 2891336453u;
-    uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
+static inline uint32_t pcg_hash_host(uint32_t v) { return pcg_hash(v); }
 
 __device__ __forceinline__ float uniform01(uint32_t seed, uint32_t a, uint32_t b) {
     uint32_t h = pcg_hash(seed ^ pcg_hash(a ^ pcg_hash(b)));

@@ -35,32 +35,32 @@ __global__ void k_obs_merge_count(ObsNorm n) {
     *n.bcount = 0.0f;
 }
 
+static void gpu_alloc_zero(void** p, size_t bytes) {
+    GPU_CHECK(gpuMalloc(p, bytes));
+    GPU_CHECK(gpuMemset(*p, 0, bytes));
+}
+
+template <typename T>
+static void gpu_alloc_fill(T** p, int n, T val) {
+    T* host = (T*)malloc(sizeof(T) * n);
+    for (int i = 0; i < n; i++) host[i] = val;
+    GPU_CHECK(gpuMalloc(p, sizeof(T) * n));
+    GPU_CHECK(gpuMemcpy(*p, host, sizeof(T) * n, gpuMemcpyHostToDevice));
+    free(host);
+}
+
 void obsnorm_create(ObsNorm* n, int D) {
     memset(n, 0, sizeof(*n));
     n->D = D;
-    GPU_CHECK(gpuMalloc(&n->mean, sizeof(double) * D));
-    GPU_CHECK(gpuMalloc(&n->var, sizeof(double) * D));
-    GPU_CHECK(gpuMalloc(&n->count, sizeof(double)));
-    GPU_CHECK(gpuMalloc(&n->scale, sizeof(float) * D));
-    GPU_CHECK(gpuMalloc(&n->shift, sizeof(float) * D));
-    GPU_CHECK(gpuMalloc(&n->bsum, sizeof(float) * D));
-    GPU_CHECK(gpuMalloc(&n->bsumsq, sizeof(float) * D));
-    GPU_CHECK(gpuMalloc(&n->bcount, sizeof(float)));
-    GPU_CHECK(gpuMemset(n->mean, 0, sizeof(double) * D));
-    GPU_CHECK(gpuMemset(n->count, 0, sizeof(double)));
-    GPU_CHECK(gpuMemset(n->bsum, 0, sizeof(float) * D));
-    GPU_CHECK(gpuMemset(n->bsumsq, 0, sizeof(float) * D));
-    GPU_CHECK(gpuMemset(n->bcount, 0, sizeof(float)));
-    GPU_CHECK(gpuMalloc(&n->done, sizeof(unsigned) * (D / 128 + 1)));
-    GPU_CHECK(gpuMemset(n->done, 0, sizeof(unsigned) * (D / 128 + 1)));
-    double* ones = (double*)malloc(sizeof(double) * D);
-    float* fones = (float*)malloc(sizeof(float) * D);
-    for (int i = 0; i < D; i++) ones[i] = 1.0, fones[i] = 1.0f;
-    GPU_CHECK(gpuMemcpy(n->var, ones, sizeof(double) * D, gpuMemcpyHostToDevice));
-    GPU_CHECK(gpuMemcpy(n->scale, fones, sizeof(float) * D, gpuMemcpyHostToDevice));
-    GPU_CHECK(gpuMemset(n->shift, 0, sizeof(float) * D));
-    free(ones);
-    free(fones);
+    gpu_alloc_zero((void**)&n->mean, sizeof(double) * D);
+    gpu_alloc_fill(&n->var, D, 1.0);
+    gpu_alloc_zero((void**)&n->count, sizeof(double));
+    gpu_alloc_fill(&n->scale, D, 1.0f);
+    gpu_alloc_zero((void**)&n->shift, sizeof(float) * D);
+    gpu_alloc_zero((void**)&n->bsum, sizeof(float) * D);
+    gpu_alloc_zero((void**)&n->bsumsq, sizeof(float) * D);
+    gpu_alloc_zero((void**)&n->bcount, sizeof(float));
+    gpu_alloc_zero((void**)&n->done, sizeof(unsigned) * (D / 128 + 1));
 }
 
 void obsnorm_free(ObsNorm* n) {
@@ -76,6 +76,15 @@ void obsnorm_merge(ObsNorm* n, float var_eps, gpuStream_t st) {
 }
 
 // -------------------------------------------------------------- exploration
+__device__ __forceinline__ int head_argmax(const float* q, const unsigned char* m, int sz) {
+    int g = -1;
+    for (int k = 0; k < sz; k++) {
+        if (m && !m[k]) continue;
+        if (g < 0 || q[k] > q[g]) g = k;
+    }
+    return g;
+}
+
 __global__ void k_eps_act(const float* q, const unsigned char* mask, int rows, ActionHeads heads, ExploreParams p,
                           int* act_dev, int* act_host, unsigned char* expl) {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
@@ -102,11 +111,8 @@ __global__ void k_eps_act(const float* q, const unsigned char* mask, int rows, A
     bool deviated = false;
     for (int h = 0; h < heads.n; h++) {
         int off = heads.offs[h], sz = heads.sizes[h];
-        int g = -1;
-        for (int k = 0; k < sz; k++) {
-            if (mr && !mr[off + k]) continue;
-            if (g < 0 || qr[off + k] > qr[off + g]) g = k;
-        }
+        const unsigned char* mh = mr ? mr + off : NULL;
+        int g = head_argmax(qr + off, mh, sz);
         assert(g >= 0);
         int a = g;
         if (left > 0) {
@@ -114,15 +120,15 @@ __global__ void k_eps_act(const float* q, const unsigned char* mask, int rows, A
             left--;
         } else if (explore) {
             float u = h == 0 ? (u0 / e) : uniform01(p.seed ^ (0x9E3779B9u * (uint32_t)h), p.step, (uint32_t)row);
-            if (!mr) {
+            if (!mh) {
                 a = min((int)(u * sz), sz - 1);
             } else {
                 int legal_n = 0;
-                for (int k = 0; k < sz; k++) legal_n += mr[off + k] != 0;
+                for (int k = 0; k < sz; k++) legal_n += mh[k] != 0;
                 assert(legal_n > 0);
                 int pick = min((int)(u * legal_n), legal_n - 1);
                 for (int k = 0; k < sz; k++) {
-                    if (mr[off + k] && pick-- == 0) {
+                    if (mh[k] && pick-- == 0) {
                         a = k;
                         break;
                     }
@@ -201,19 +207,16 @@ void explorer_create(Explorer* ex, const Config* c, int N) {
         GPU_CHECK(gpuMemcpy(ex->depth_w, ex->depth_w_h, sizeof(float) * nb, gpuMemcpyHostToDevice));
     }
     if (ex->ez_depth > 0.0f) {
-        GPU_CHECK(gpuMalloc(&ex->ez_left, sizeof(int) * N));
-        GPU_CHECK(gpuMemset(ex->ez_left, 0, sizeof(int) * N));
+        gpu_alloc_zero((void**)&ex->ez_left, sizeof(int) * N);
         GPU_CHECK(gpuMalloc(&ex->ez_act, sizeof(int) * N));
     }
 }
 
 void explorer_destroy(Explorer* ex) {
-    if (ex->ez_left) GPU_CHECK(gpuFree(ex->ez_left));
-    if (ex->ez_act) GPU_CHECK(gpuFree(ex->ez_act));
-    if (ex->depth_w) GPU_CHECK(gpuFree(ex->depth_w));
-    if (ex->depth_hist) GPU_CHECK(gpuFree(ex->depth_hist));
-    if (ex->depth_w_h) GPU_CHECK(gpuFreeHost(ex->depth_w_h));
-    if (ex->depth_hist_h) GPU_CHECK(gpuFreeHost(ex->depth_hist_h));
+    for (void* p : {(void*)ex->ez_left, (void*)ex->ez_act, (void*)ex->depth_w, (void*)ex->depth_hist})
+        if (p) GPU_CHECK(gpuFree(p));
+    for (void* p : {(void*)ex->depth_w_h, (void*)ex->depth_hist_h})
+        if (p) GPU_CHECK(gpuFreeHost(p));
     free(ex->depth_v);
     free(ex->depth_width);
     memset(ex, 0, sizeof(*ex));
@@ -221,21 +224,8 @@ void explorer_destroy(Explorer* ex) {
 
 ExploreParams explorer_params(const Explorer* ex, uint32_t seed, uint32_t step, const unsigned char* ended_d,
                               const unsigned char* ended_t, const int* ep_step) {
-    ExploreParams p;
-    p.eps_max = ex->eps_max;
-    p.eps_ratio = ex->eps_ratio;
-    p.seed = seed;
-    p.step = step;
-    p.ez_left = ex->ez_left;
-    p.ez_act = ex->ez_act;
-    p.ended_d = ended_d;
-    p.ended_t = ended_t;
-    p.ez_depth = ex->ez_depth;
-    p.ez_ladder = ex->ez_ladder;
-    p.ep_step = ep_step;
-    p.depth_w = ex->depth_w;
-    p.depth_bins = ex->depth_bins;
-    return p;
+    return {ex->eps_max, ex->eps_ratio, seed, step, ex->ez_left, ex->ez_act, ended_d, ended_t,
+            ex->ez_depth, ex->ez_ladder, ep_step, ex->depth_w, ex->depth_bins};
 }
 
 void explorer_update_depth(Explorer* ex, const int* ep_step_buf, long total_rows, gpuStream_t st) {
@@ -261,11 +251,8 @@ __global__ void k_max_q(const float* q, const unsigned char* mask, int rows, Act
     float vsum = 0.0f, gsum = 0.0f;
     for (int h = 0; h < heads.n; h++) {
         int off = heads.offs[h], sz = heads.sizes[h];
-        float m = -INFINITY;
-        for (int k = 0; k < sz; k++) {
-            if (mr && !mr[off + k]) continue;
-            m = fmaxf(m, qr[off + k]);
-        }
+        int g = head_argmax(qr + off, mr ? mr + off : NULL, sz);
+        float m = g >= 0 ? qr[off + g] : -INFINITY;
         vsum += m;
         if (act && gap) gsum += m - qr[off + act[(long)row * heads.n + h]];
     }
@@ -422,10 +409,7 @@ void rollout_alloc(Rollout* r, int T, int N, int obs_row_bytes, int action_dim, 
     r->H = H;
     long S = (long)(T + 1) * N;
     r->GL = GL;
-    if (GL) {
-        GPU_CHECK(gpuMalloc(&r->h0, sizeof(float) * (long)GL * N * H));
-        GPU_CHECK(gpuMemset(r->h0, 0, sizeof(float) * (long)GL * N * H));
-    }
+    if (GL) gpu_alloc_zero((void**)&r->h0, sizeof(float) * (long)GL * N * H);
     GPU_CHECK(gpuMalloc(&r->obs, S * obs_row_bytes));
     if (mask_bytes > 0) GPU_CHECK(gpuMalloc(&r->mask, S * mask_bytes));
     GPU_CHECK(gpuMalloc(&r->act, sizeof(int) * S * action_dim));

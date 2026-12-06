@@ -12,6 +12,16 @@
 #include "ad/api.h"
 
 namespace ad {
+
+__attribute__((format(printf, 1, 2))) inline std::string strf(const char* f, ...) {
+    char b[2048];
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(b, sizeof(b), f, ap);
+    va_end(ap);
+    return b;
+}
+
 namespace detail {
 
 static const uint32_t NONE = 0xffffffffu;
@@ -164,6 +174,7 @@ struct Named {
 struct ExternCall {
     ExternOp op;
     std::vector<uint32_t> inputs;
+    std::vector<uint32_t> outputs;
 };
 
 struct GraphImpl {
@@ -283,23 +294,48 @@ inline uint32_t mk(GraphImpl& gi, Op op, DType dt, Shape sh, uint32_t a, uint32_
 inline const Node& nd(const GraphImpl& gi, uint32_t id) { return gi.nodes[id]; }
 inline Shape shp(const GraphImpl& gi, uint32_t id) { return gi.nodes[id].shape; }
 
-// An extern call's output nodes, in output order (created right after it).
-inline std::vector<uint32_t> extern_outputs(const GraphImpl& gi, uint32_t call) {
-    std::vector<uint32_t> out;
-    size_t n = gi.externs[gi.nodes[call].i[0]].op.outputs.size();
-    for (uint32_t j = call + 1; j < gi.nodes.size() && out.size() < n; j++)
-        if (gi.nodes[j].op == Op::ExternOut && gi.nodes[j].in[0] == call) out.push_back(j);
-    return out;
+// An extern call's output nodes, in output order (populated in extern_op).
+inline const std::vector<uint32_t>& extern_outputs(const GraphImpl& gi, uint32_t call) {
+    return gi.externs[gi.nodes[call].i[0]].outputs;
 }
+
+struct NodeInputs {
+    uint32_t buf[6]{};
+    const uint32_t* p = buf;
+    int n = 0;
+
+    NodeInputs() = default;
+    NodeInputs(const NodeInputs& o) { *this = o; }
+    NodeInputs& operator=(const NodeInputs& o) {
+        n = o.n;
+        p = o.p == o.buf ? (std::copy_n(o.buf, n, buf), buf) : o.p;
+        return *this;
+    }
+
+    const uint32_t* begin() const { return p; }
+    const uint32_t* end() const { return p + n; }
+    size_t size() const { return (size_t)n; }
+    bool empty() const { return n == 0; }
+    uint32_t operator[](size_t i) const { return p[i]; }
+};
 
 // Inputs a node reads, including the SeqLayout tensors a scan reads and an
 // extern call's inputs.
-inline std::vector<uint32_t> node_inputs(const GraphImpl& gi, const Node& n) {
-    if (n.op == Op::Extern) return gi.externs[n.i[0]].inputs;
-    std::vector<uint32_t> out;
+inline NodeInputs node_inputs(const GraphImpl& gi, const Node& node) {
+    NodeInputs out;
+    if (node.op == Op::Extern) {
+        const auto& ins = gi.externs[node.i[0]].inputs;
+        out.p = ins.data();
+        out.n = (int)ins.size();
+        return out;
+    }
     for (int j = 0; j < 3; j++)
-        if (n.in[j] != NONE) out.push_back(n.in[j]);
-    if (info(n.op).kind == OpKind::Scan) out.insert(out.end(), {gi.seq.env.id_, gi.seq.done.id_, gi.seq.trunc.id_});
+        if (node.in[j] != NONE) out.buf[out.n++] = node.in[j];
+    if (info(node.op).kind == OpKind::Scan) {
+        out.buf[out.n++] = gi.seq.env.id_;
+        out.buf[out.n++] = gi.seq.done.id_;
+        out.buf[out.n++] = gi.seq.trunc.id_;
+    }
     return out;
 }
 
@@ -350,6 +386,13 @@ inline void need_float(const GraphImpl& gi, uint32_t x, Site s, const char* what
     if (nd(gi, x).dt == DType::I32 || nd(gi, x).dt == DType::U8) fail(s, "%s of an integer tensor", what);
 }
 
+inline uint32_t expand(GraphImpl& gi, uint32_t x, Shape to, Site s) {
+    Shape xs = shp(gi, x), o;
+    if (!try_bshape(xs, to, &o) || !same_shape(o, to))
+        fail(s, "expand %s to %s", shape_str(xs).c_str(), shape_str(to).c_str());
+    if (same_shape(xs, to)) return x;
+    return mk(gi, Op::Expand, DType::F32, to, x, NONE, NONE, s);
+}
 inline uint32_t unary(GraphImpl& gi, Op op, uint32_t x, Site s) {
     need_float(gi, x, s, info(op).name);
     const Node& nx = nd(gi, x);
@@ -386,6 +429,12 @@ inline uint32_t binary(GraphImpl& gi, Op op, uint32_t a, uint32_t b, Site s) {
         if (na.op == Op::Const && na.f[0] == 0.0 && op == Op::Add) return b;
         if (na.op == Op::Const && na.f[0] == 1.0 && op == Op::Mul) return b;
     }
+    if (op == Op::Sub && na.op == Op::Const && na.f[0] == 0.0 && na.dt == DType::F32)
+        return expand(gi, unary(gi, Op::Neg, b, s), o, s);
+    if (op == Op::Mul && a == b)
+        return expand(gi, unary(gi, Op::Sq, a, s), o, s);
+    if ((op == Op::Add || op == Op::Mul || op == Op::Eq || op == Op::Ne || op == Op::And || op == Op::Or) && a > b)
+        std::swap(a, b);
     return mk(gi, op, DType::F32, o, a, b, NONE, s);
 }
 // cond != 0 picks a; a cond that could carry a gradient is compared first, so
@@ -394,14 +443,10 @@ inline uint32_t where3(GraphImpl& gi, uint32_t c, uint32_t a, uint32_t b, Site s
     if (!(nd(gi, c).flags & NF_NONDIFF)) c = binary(gi, Op::Ne, c, konst(gi, 0.0, s), s);
     need_float(gi, a, s, "where"), need_float(gi, b, s, "where");
     Shape o = bshape(bshape(shp(gi, c), shp(gi, a), s, "where"), shp(gi, b), s, "where");
+    if (a == b) return expand(gi, a, o, s);
+    const Node& nc = nd(gi, c);
+    if (nc.op == Op::Const) return expand(gi, nc.f[0] != 0.0 ? a : b, o, s);
     return mk(gi, Op::Where, DType::F32, o, c, a, b, s);
-}
-inline uint32_t expand(GraphImpl& gi, uint32_t x, Shape to, Site s) {
-    Shape xs = shp(gi, x), o;
-    if (!try_bshape(xs, to, &o) || !same_shape(o, to))
-        fail(s, "expand %s to %s", shape_str(xs).c_str(), shape_str(to).c_str());
-    if (same_shape(xs, to)) return x;
-    return mk(gi, Op::Expand, DType::F32, to, x, NONE, NONE, s);
 }
 inline uint32_t reshape(GraphImpl& gi, uint32_t x, Shape o, Site s) {
     Shape xs = shp(gi, x);

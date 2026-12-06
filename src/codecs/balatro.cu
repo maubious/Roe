@@ -16,6 +16,7 @@
 #include "ad/params.h"
 #include "ad/program.h"
 #include "codecs/balatro.h"
+#include "codecs/registry.h"
 #include "gpu.h"
 #include "nn.cuh"
 #include "pqn/kernels.cuh"
@@ -786,54 +787,66 @@ __device__ __forceinline__ void ba_fxp_atomic_add(long* addr, float value) {
 }
 
 // ------------------------------------------------------------------ encoder GPU kernels
-static constexpr int kScalarOffsets[44] = {
-    offsetof(ObservationGlobals, stake), offsetof(ObservationGlobals, win_ante),
-    offsetof(ObservationGlobals, stake_scaling), offsetof(ObservationGlobals, blind_on_deck),
-    offsetof(ObservationGlobals, ante), offsetof(ObservationGlobals, round),
-    offsetof(ObservationGlobals, blind_disabled), offsetof(ObservationGlobals, hand_sort_suit),
-    offsetof(ObservationGlobals, boss_rerolled), offsetof(ObservationGlobals, free_rerolls),
-    offsetof(ObservationGlobals, reroll_base), offsetof(ObservationGlobals, reroll_increase),
-    offsetof(ObservationGlobals, discount_percent), offsetof(ObservationGlobals, hands_per_round),
-    offsetof(ObservationGlobals, discards_per_round), offsetof(ObservationGlobals, base_hand_size),
-    offsetof(ObservationGlobals, hand_size), offsetof(ObservationGlobals, joker_slots),
-    offsetof(ObservationGlobals, consumable_slots), offsetof(ObservationGlobals, skips),
-    offsetof(ObservationGlobals, pack_choices), offsetof(ObservationGlobals, pack_kind),
-    offsetof(ObservationGlobals, shop_return_phase), offsetof(ObservationGlobals, first_shop_buffoon),
-    offsetof(ObservationGlobals, shop_joker_max), offsetof(ObservationGlobals, double_tag),
-    offsetof(ObservationGlobals, tag_hand_bonus), offsetof(ObservationGlobals, tag_force_rarity),
-    offsetof(ObservationGlobals, tag_force_rarity_count), offsetof(ObservationGlobals, tag_force_edition),
-    offsetof(ObservationGlobals, tag_force_edition_count), offsetof(ObservationGlobals, tag_voucher_pending),
-    offsetof(ObservationGlobals, tag_coupon_pending), offsetof(ObservationGlobals, tag_coupon_active),
-    offsetof(ObservationGlobals, tag_saved_discount), offsetof(ObservationGlobals, tag_investment_pending),
-    offsetof(ObservationGlobals, tag_d_six_pending), offsetof(ObservationGlobals, tag_d_six_active),
-    offsetof(ObservationGlobals, ecto_penalty), offsetof(ObservationGlobals, gros_michel_extinct),
-    offsetof(ObservationGlobals, hands_left), offsetof(ObservationGlobals, discards_left),
-    offsetof(ObservationGlobals, hands_played), offsetof(ObservationGlobals, discards_used),
-};
+#define BA_SCALAR_OFFSETS_LIST \
+    offsetof(ObservationGlobals, stake), offsetof(ObservationGlobals, win_ante), \
+    offsetof(ObservationGlobals, stake_scaling), offsetof(ObservationGlobals, blind_on_deck), \
+    offsetof(ObservationGlobals, ante), offsetof(ObservationGlobals, round), \
+    offsetof(ObservationGlobals, blind_disabled), offsetof(ObservationGlobals, hand_sort_suit), \
+    offsetof(ObservationGlobals, boss_rerolled), offsetof(ObservationGlobals, free_rerolls), \
+    offsetof(ObservationGlobals, reroll_base), offsetof(ObservationGlobals, reroll_increase), \
+    offsetof(ObservationGlobals, discount_percent), offsetof(ObservationGlobals, hands_per_round), \
+    offsetof(ObservationGlobals, discards_per_round), offsetof(ObservationGlobals, base_hand_size), \
+    offsetof(ObservationGlobals, hand_size), offsetof(ObservationGlobals, joker_slots), \
+    offsetof(ObservationGlobals, consumable_slots), offsetof(ObservationGlobals, skips), \
+    offsetof(ObservationGlobals, pack_choices), offsetof(ObservationGlobals, pack_kind), \
+    offsetof(ObservationGlobals, shop_return_phase), offsetof(ObservationGlobals, first_shop_buffoon), \
+    offsetof(ObservationGlobals, shop_joker_max), offsetof(ObservationGlobals, double_tag), \
+    offsetof(ObservationGlobals, tag_hand_bonus), offsetof(ObservationGlobals, tag_force_rarity), \
+    offsetof(ObservationGlobals, tag_force_rarity_count), offsetof(ObservationGlobals, tag_force_edition), \
+    offsetof(ObservationGlobals, tag_force_edition_count), offsetof(ObservationGlobals, tag_voucher_pending), \
+    offsetof(ObservationGlobals, tag_coupon_pending), offsetof(ObservationGlobals, tag_coupon_active), \
+    offsetof(ObservationGlobals, tag_saved_discount), offsetof(ObservationGlobals, tag_investment_pending), \
+    offsetof(ObservationGlobals, tag_d_six_pending), offsetof(ObservationGlobals, tag_d_six_active), \
+    offsetof(ObservationGlobals, ecto_penalty), offsetof(ObservationGlobals, gros_michel_extinct), \
+    offsetof(ObservationGlobals, hands_left), offsetof(ObservationGlobals, discards_left), \
+    offsetof(ObservationGlobals, hands_played), offsetof(ObservationGlobals, discards_used)
 
-static constexpr int kCountOffsets[11] = {
-    offsetof(Observation, counts) + offsetof(ObservationCounts, hand_count),
-    offsetof(Observation, counts) + offsetof(ObservationCounts, joker_count),
-    offsetof(Observation, counts) + offsetof(ObservationCounts, consumable_count),
-    offsetof(Observation, counts) + offsetof(ObservationCounts, shop_count),
-    offsetof(Observation, counts) + offsetof(ObservationCounts, voucher_count),
-    offsetof(Observation, counts) + offsetof(ObservationCounts, booster_count),
-    offsetof(Observation, counts) + offsetof(ObservationCounts, pack_count),
-    offsetof(Observation, counts) + offsetof(ObservationCounts, deck_count),
-    offsetof(Observation, counts) + offsetof(ObservationCounts, discard_count),
-    offsetof(Observation, counts) + offsetof(ObservationCounts, special_count),
-    offsetof(Observation, counts) + offsetof(ObservationCounts, total_playing_cards),
-};
+#define BA_COUNT_OFFSETS_LIST \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, hand_count), \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, joker_count), \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, consumable_count), \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, shop_count), \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, voucher_count), \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, booster_count), \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, pack_count), \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, deck_count), \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, discard_count), \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, special_count), \
+    offsetof(Observation, counts) + offsetof(ObservationCounts, total_playing_cards)
 
-static constexpr float kCountScales[11] = {
-    1.0f / 16.0f, 1.0f / 8.0f,  1.0f / 4.0f,   1.0f / 4.0f,   1.0f / 2.0f,  1.0f / 2.0f,
-    1.0f / 5.0f,  1.0f / 64.0f, 1.0f / 64.0f,  1.0f / 64.0f,  1.0f / 64.0f,
-};
+#define BA_COUNT_SCALES_LIST \
+    1.0f / 16.0f, 1.0f / 8.0f,  1.0f / 4.0f,   1.0f / 4.0f,   1.0f / 2.0f,  1.0f / 2.0f, \
+    1.0f / 5.0f,  1.0f / 64.0f, 1.0f / 64.0f,  1.0f / 64.0f,  1.0f / 64.0f
+
+#if !BA_DEV_CODE
+static constexpr int kScalarOffsets[44] = {BA_SCALAR_OFFSETS_LIST};
+#endif
+static __device__ __constant__ int d_kScalarOffsets[44] = {BA_SCALAR_OFFSETS_LIST};
+
+static constexpr int kCountOffsets[11] = {BA_COUNT_OFFSETS_LIST};
+static __device__ __constant__ int d_kCountOffsets[11] = {BA_COUNT_OFFSETS_LIST};
+
+static constexpr float kCountScales[11] = {BA_COUNT_SCALES_LIST};
+static __device__ __constant__ float d_kCountScales[11] = {BA_COUNT_SCALES_LIST};
 
 __host__ __device__ __forceinline__ float global_scalar_value(const unsigned char* obs, int64_t in, int base, int s) {
     if (s < 44) {
         float div = (s == 12) ? 100.0f : 8.0f;
+#if BA_DEV_CODE
+        return (float)read_byte(obs, in, base + d_kScalarOffsets[s]) / div;
+#else
         return (float)read_byte(obs, in, base + kScalarOffsets[s]) / div;
+#endif
     }
     if (s < 46) {
         int off = (s == 44) ? offsetof(ObservationGlobals, unused_discards)
@@ -862,6 +875,253 @@ __host__ __device__ __forceinline__ float global_scalar_value(const unsigned cha
         return sf5 > 0.0f ? fminf(exp2f(sf5) - 1.0f, 2.0f) : 0.0f;
     }
     return read_f32(obs, in, base + offsetof(ObservationGlobals, joker_rate) + 4 * (s - 60)) / 20.0f;
+}
+
+template <typename Real, typename T>
+__host__ __device__ __forceinline__ Real load_embed(const T* p, int idx) {
+    if constexpr (sizeof(T) == sizeof(double)) return (Real)p[idx];
+    else return (Real)act2f(p[idx]);
+}
+
+template <typename Real, typename T>
+__host__ __device__ __forceinline__ Real read_global_feature(const unsigned char* obs, int64_t in, int base,
+                                                             const T* se, int local, int deck, int blind, int boss,
+                                                             int voucher, int tarot, int pending) {
+    if (local < 48) {
+        int d = local & 7, row = local >> 3;
+        if (row == 0) return load_embed<Real>(se, (STATE_DECK_ROW + (deck < DECK_EMBED_ROWS ? deck : 0)) * 8 + d);
+        if (row == 1) return load_embed<Real>(se, (STATE_BLIND_ROW + (blind < BLIND_COUNT ? blind : 0)) * 8 + d);
+        if (row == 2) return load_embed<Real>(se, (STATE_BLIND_ROW + (boss < BLIND_COUNT ? boss : 0)) * 8 + d);
+        if (row == 3) {
+            int vi = (voucher >= CENTER_V_ANTIMATTER && voucher <= CENTER_V_WASTEFUL)
+                         ? (voucher - CENTER_V_ANTIMATTER + 1) : 0;
+            return load_embed<Real>(se, (STATE_VOUCHER_ROW + vi) * 8 + d);
+        }
+        int tid = row == 4 ? tarot : pending;
+        return load_embed<Real>(se, (STATE_TAROT_ROW + (tid < CENTER_COUNT ? tid : 0)) * 8 + d);
+    }
+    if (local < OFF_MOST_PLAYED)
+        return (local - OFF_PHASE) == read_byte(obs, in, base + offsetof(ObservationGlobals, phase)) ? (Real)1 : (Real)0;
+    if (local < OFF_PLAYED_HANDS) {
+        int off = local < OFF_LAST_HAND ? OFF_MOST_PLAYED : local < OFF_LOCK_EMBED ? OFF_LAST_HAND : OFF_LOCK_EMBED;
+        int fld = local < OFF_LAST_HAND ? offsetof(ObservationGlobals, most_played_hand)
+                  : local < OFF_LOCK_EMBED ? offsetof(ObservationGlobals, last_hand_type)
+                                           : offsetof(ObservationGlobals, blind_only_hand);
+        int h = read_byte(obs, in, base + fld);
+        return load_embed<Real>(se, (STATE_LOCK_ROW + (h < HAND_COUNT ? h : HAND_COUNT)) * 8 + local - off);
+    }
+    if (local < OFF_SKIP_EMBED) {
+        int off = local < OFF_PLANET_USAGE ? OFF_PLAYED_HANDS : OFF_PLANET_USAGE;
+        int fld = local < OFF_PLANET_USAGE ? offsetof(ObservationGlobals, blind_hands_mask)
+                                           : offsetof(ObservationGlobals, planet_usage_mask);
+        int base_row = local < OFF_PLANET_USAGE ? STATE_PLAYED_HAND_ROW : STATE_PLANET_HAND_ROW;
+        int d = local - off;
+        uint32_t m = read_u16(obs, in, base + fld) & 0x0FFFu;
+        Real sum = 0;
+        while (m) {
+            int h = ctz32(m);
+            m &= m - 1;
+            sum += load_embed<Real>(se, (base_row + h) * 8 + d);
+        }
+        return sum;
+    }
+    if (local < OFF_TAG_EMBED) {
+        int d = local - OFF_SKIP_EMBED;
+        int sm = read_byte(obs, in, base + offsetof(ObservationGlobals, blind_skipped_mask));
+        Real sum = 0;
+        for (int s = 0; s < 3; ++s)
+            if ((sm >> s) & 1) sum += load_embed<Real>(se, (STATE_SKIP_ROW + s) * 8 + d);
+        return sum;
+    }
+    if (local < OFF_BLIND_TAGS) {
+        int at = read_byte(obs, in, base + offsetof(ObservationGlobals, active_tag));
+        return load_embed<Real>(se, (STATE_TAG_ROW + (at < TAG_COUNT ? at : 0)) * 8 + local - OFF_TAG_EMBED);
+    }
+    if (local < OFF_ANCIENT_SUIT) {
+        int item = (local - OFF_BLIND_TAGS) >> 2, d = (local - OFF_BLIND_TAGS) & 3;
+        int bt = read_byte(obs, in, base + offsetof(ObservationGlobals, blind_tags) + item);
+        return load_embed<Real>(se, (STATE_TAG_ROW + (bt < TAG_COUNT ? bt : 0)) * 8 + d);
+    }
+    if (local < OFF_ORBITAL) {
+        static constexpr int offs[5] = {
+            offsetof(ObservationGlobals, ancient_suit), offsetof(ObservationGlobals, idol_rank),
+            offsetof(ObservationGlobals, idol_suit),    offsetof(ObservationGlobals, mail_rank),
+            offsetof(ObservationGlobals, castle_suit),
+        };
+        int idx = (local - OFF_ANCIENT_SUIT) >> 3, d = (local - OFF_ANCIENT_SUIT) & 7;
+        int val = read_byte(obs, in, base + offs[idx]);
+        bool is_suit = (idx == 0 || idx == 2 || idx == 4);
+        int row = is_suit ? (STATE_SUIT_ROW + (val < 4 ? val : 0)) : (STATE_RANK_ROW + (val < 15 ? val : 0));
+        return load_embed<Real>(se, row * 8 + d);
+    }
+    if (local < OFF_SCALARS) {
+        int item = (local - OFF_ORBITAL) >> 3, d = (local - OFF_ORBITAL) & 7;
+        int h = read_byte(obs, in, base + offsetof(ObservationGlobals, orbital_hands) + item);
+        return load_embed<Real>(se, (STATE_LOCK_ROW + (h < HAND_COUNT ? h : HAND_COUNT)) * 8 + d);
+    }
+    return (Real)global_scalar_value(obs, in, base, local - OFF_SCALARS);
+}
+
+template <typename Real, typename Emit>
+__host__ __device__ __forceinline__ void emit_token_embed_terms(
+    int sec, int local, bool playing, int id, int enh, int ed, int seal, int flags, int state0, int rank, int suit,
+    bool visible_rs, int kind, const uint8_t* hc, const ConsumableSignature* csigs, const JokerSignature* jsigs,
+    Emit&& emit) {
+    emit(TOKEN_ZONE_ROW + sec, (Real)1);
+    if (!playing) emit(TOKEN_CENTER_ROW + id, (Real)1);
+    if (sec == ZONE_HAND) {
+        emit(TOKEN_HAND_POS_ROW + local, (Real)1);
+        if (visible_rs) {
+            int rc = hc[rank - 2] < 5 ? (int)hc[rank - 2] : 5;
+            int sc = hc[13 + suit] < 5 ? (int)hc[13 + suit] : 5;
+            int rl = (int)hc[17 + rank - 2];
+            uint16_t sm = ((uint16_t)hc[30] | ((uint16_t)hc[31] << 8)) & 0xFFE0u;
+            emit(TOKEN_RANK_COUNT_ROW + rc, (Real)1);
+            emit(TOKEN_SUIT_COUNT_ROW + sc, (Real)1);
+            emit(TOKEN_RUN_LENGTH_ROW + rl, (Real)1);
+            for (int R = 5; R <= 14; ++R)
+                if ((sm & (1u << R)) && ((rank >= R - 4 && rank <= R) || (rank == 14 && R == 5)))
+                    emit(TOKEN_STRAIGHT_ANCHOR_ROW + (R - 5), (Real)1);
+        }
+    } else if (sec == ZONE_JOKER) {
+        emit(TOKEN_JOKER_POS_ROW + local, (Real)1);
+    } else if (sec == ZONE_CONSUMABLE) {
+        emit(TOKEN_CONSUMABLE_POS_ROW + local, (Real)1);
+    }
+    if (!playing && id >= 0 && id < CENTER_COUNT) {
+        if (kind == 2) {
+            const ConsumableSignature* csig = &csigs[id];
+            emit(TOKEN_CONSUMABLE_CLASS_ROW + consumable_class((uint16_t)id), (Real)1);
+            if (csig->kind < 20) emit(TOKEN_CONS_KIND_ROW + csig->kind, (Real)1);
+            if (csig->target_effect == TARGET_SUIT && csig->target_value < 4)
+                emit(TOKEN_SUIT_ROW + csig->target_value, (Real)1);
+            else if (csig->target_effect == TARGET_ENHANCEMENT && csig->target_value > 0 && csig->target_value < 9)
+                emit(TOKEN_ENH_ROW + csig->target_value, (Real)1);
+            else if (csig->target_effect == TARGET_SEAL && csig->target_value > 0 && csig->target_value < 5)
+                emit(TOKEN_SEAL_ROW + csig->target_value, (Real)1);
+            else if (csig->kind == CONS_PLANET && csig->planet_hand < HAND_COUNT)
+                emit(TOKEN_HAND_TYPE_ROW + csig->planet_hand, (Real)1);
+        } else if (kind == 1) {
+            const JokerSignature* jsig = &jsigs[id];
+            if (jsig->trigger < 7) emit(TOKEN_JOKER_TRIG_ROW + jsig->trigger, (Real)1);
+            if (jsig->condition < 11) emit(TOKEN_JOKER_COND_ROW + jsig->condition, (Real)1);
+            if (jsig->scale < 18) emit(TOKEN_JOKER_SCALE_ROW + jsig->scale, (Real)1);
+            if (jsig->rule < 6) emit(TOKEN_JOKER_RULE_ROW + jsig->rule, (Real)1);
+            if (jsig->condition == SIG_COND_SUIT && jsig->cond_value < 4)
+                emit(TOKEN_SUIT_ROW + jsig->cond_value, (Real)1);
+            else if (jsig->condition == SIG_COND_RANK && jsig->cond_value >= 2 && jsig->cond_value <= 14)
+                emit(TOKEN_RANK_ROW + jsig->cond_value, (Real)1);
+            else if (jsig->condition == SIG_COND_RANK_SET && (jsig->rank_mask & 0x1FFFu)) {
+                uint32_t rm = jsig->rank_mask & 0x1FFFu;
+                Real inv_rm = (Real)1 / (Real)popcnt64(rm);
+                while (rm) {
+                    int r = ctz32(rm);
+                    rm &= rm - 1;
+                    emit(TOKEN_RANK_ROW + r + 2, inv_rm);
+                }
+            } else if (jsig->condition == SIG_COND_HAND_TYPE && jsig->cond_value < HAND_COUNT)
+                emit(TOKEN_HAND_TYPE_ROW + jsig->cond_value, (Real)1);
+            else if (jsig->condition == SIG_COND_ENHANCEMENT && jsig->cond_value > 0 && jsig->cond_value < 9)
+                emit(TOKEN_ENH_ROW + jsig->cond_value, (Real)1);
+            if (id == CENTER_J_TODO_LIST && state0 >= 0 && state0 < HAND_COUNT)
+                emit(TOKEN_HAND_TYPE_ROW + state0, (Real)1);
+        }
+    }
+    if (enh > 0 && enh < 9) emit(TOKEN_ENH_ROW + enh, (Real)1);
+    if (ed > 0 && ed < 5) emit(TOKEN_ED_ROW + ed, (Real)1);
+    if (seal > 0 && seal < 5) emit(TOKEN_SEAL_ROW + seal, (Real)1);
+#pragma unroll
+    for (int f = 0; f < CARD_FLAG_ROWS; ++f)
+        if ((flags >> f) & 1) emit(TOKEN_FLAG_ROW + f, (Real)1);
+}
+
+__host__ __device__ __forceinline__ void fill_special_raw(
+    const unsigned char* obs, int64_t in, int special, float raw[RAW_DIM],
+    int& rank, int& suit, int& enh, int& ed, int& seal, int& flags, int& loc) {
+    int offset = offsetof(Observation, specials) + special * (int)sizeof(DeckCardView);
+    int attr = read_u16(obs, in, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, attributes));
+    rank = attr & 15;
+    suit = (attr >> 4) & 3;
+    enh = (attr >> 6) & 15;
+    ed = (attr >> 10) & 7;
+    seal = (attr >> 13) & 7;
+    flags = read_byte(obs, in, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, flags));
+    int perma = (int16_t)read_u16(obs, in, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, perma_bonus));
+    loc = read_byte(obs, in, offset + offsetof(DeckCardView, location));
+    assert(loc < 2);
+    for (int k = 0; k < RAW_DIM; ++k) raw[k] = 0.0f;
+    raw[0] = (float)rank / 14.0f;
+    raw[1] = (float)suit / 3.0f;
+    raw[2] = (float)enh / 8.0f;
+    raw[3] = (float)ed / 4.0f;
+    raw[4] = (float)seal / 4.0f;
+    raw[5] = (float)flags / 127.0f;
+    raw[7] = 1.0f;
+    raw[24] = (float)perma / (fabsf((float)perma) + 10.0f);
+    raw[25] = (float)perma / 100.0f;
+}
+
+struct FwdEmitAct {
+    const act_t* te;
+    int d;
+    float& z;
+    __host__ __device__ __forceinline__ void operator()(int row, float w) const {
+        z += w * act2f(te[row * TOKEN_DIM + d]);
+    }
+    __host__ __device__ __forceinline__ void operator()(int row) const { z += act2f(te[row * TOKEN_DIM + d]); }
+};
+
+struct FwdEmitF64 {
+    const double* te;
+    int d;
+    double& z;
+    __host__ __device__ __forceinline__ void operator()(int row, double w) const {
+        z += w * te[row * TOKEN_DIM + d];
+    }
+    __host__ __device__ __forceinline__ void operator()(int row) const { z += te[row * TOKEN_DIM + d]; }
+};
+
+struct BwdEmitDev {
+    long* acc;
+    int d;
+    float g;
+    __host__ __device__ __forceinline__ void operator()(int row, float w) const {
+#if BA_DEV_CODE
+        ba_fxp_atomic_add(&acc[row * TOKEN_DIM + d], g * w);
+#else
+        (void)row, (void)w;
+#endif
+    }
+    __host__ __device__ __forceinline__ void operator()(int row) const {
+#if BA_DEV_CODE
+        ba_fxp_atomic_add(&acc[row * TOKEN_DIM + d], g);
+#else
+        (void)row;
+#endif
+    }
+};
+
+struct BwdEmitF64 {
+    double* acc;
+    int d;
+    double g;
+    __host__ __device__ __forceinline__ void operator()(int row, double w) const {
+        acc[row * TOKEN_DIM + d] += g * w;
+    }
+    __host__ __device__ __forceinline__ void operator()(int row) const { acc[row * TOKEN_DIM + d] += g; }
+};
+
+template <typename Emit>
+__host__ __device__ __forceinline__ void emit_special_embed_terms(int loc, int enh, int ed, int seal, int flags,
+                                                                  Emit&& emit) {
+    emit(TOKEN_ZONE_ROW + SPECIAL_ZONE);
+    emit(TOKEN_LOCATION_ROW + loc);
+    if (enh > 0 && enh < 9) emit(TOKEN_ENH_ROW + enh);
+    if (ed > 0 && ed < 5) emit(TOKEN_ED_ROW + ed);
+    if (seal > 0 && seal < 5) emit(TOKEN_SEAL_ROW + seal);
+#pragma unroll
+    for (int f = 0; f < CARD_FLAG_ROWS; ++f)
+        if ((flags >> f) & 1) emit(TOKEN_FLAG_ROW + f);
 }
 
 __global__ void encode_globals_kernel(act_t* __restrict__ pooled, const act_t* __restrict__ state_embed,
@@ -912,8 +1172,8 @@ __global__ void encode_globals_kernel(act_t* __restrict__ pooled, const act_t* _
     }
 
     for (int i = threadIdx.x; i < COUNT_FEATURES; i += blockDim.x) {
-        int raw = i < 7 ? read_byte(obs, in, kCountOffsets[i]) : read_u16(obs, in, kCountOffsets[i]);
-        pooled[(int64_t)b * TOTAL + OFF_COUNTS + i] = f2act((float)raw * kCountScales[i]);
+        int raw = i < 7 ? read_byte(obs, in, d_kCountOffsets[i]) : read_u16(obs, in, d_kCountOffsets[i]);
+        pooled[(int64_t)b * TOTAL + OFF_COUNTS + i] = f2act((float)raw * d_kCountScales[i]);
     }
 
     for (int local = threadIdx.x; local < 48; local += blockDim.x) {
@@ -924,89 +1184,8 @@ __global__ void encode_globals_kernel(act_t* __restrict__ pooled, const act_t* _
     }
 
     for (int local = threadIdx.x; local < GLOBALS_FEATURES; local += blockDim.x) {
-        float value = 0.0f;
-        if (local < 48) {
-            int d = local & 7, row = local >> 3;
-            if (row == 0) value = act2f(state_embed[(STATE_DECK_ROW + (deck < DECK_EMBED_ROWS ? deck : 0)) * 8 + d]);
-            else if (row == 1) value = act2f(state_embed[(STATE_BLIND_ROW + (blind < BLIND_COUNT ? blind : 0)) * 8 + d]);
-            else if (row == 2) value = act2f(state_embed[(STATE_BLIND_ROW + (boss < BLIND_COUNT ? boss : 0)) * 8 + d]);
-            else if (row == 3) {
-                int v_idx = (voucher >= CENTER_V_ANTIMATTER && voucher <= CENTER_V_WASTEFUL)
-                                ? (voucher - CENTER_V_ANTIMATTER + 1) : 0;
-                value = act2f(state_embed[(STATE_VOUCHER_ROW + v_idx) * 8 + d]);
-            } else if (row == 4) {
-                value = act2f(state_embed[(STATE_TAROT_ROW + (tarot < CENTER_COUNT ? tarot : 0)) * 8 + d]);
-            } else {
-                value = act2f(state_embed[(STATE_TAROT_ROW + (pending < CENTER_COUNT ? pending : 0)) * 8 + d]);
-            }
-        } else if (local < OFF_MOST_PLAYED) {
-            int phase = read_byte(obs, in, base + offsetof(ObservationGlobals, phase));
-            value = (local - OFF_PHASE) == phase ? 1.0f : 0.0f;
-        } else if (local < OFF_LAST_HAND) {
-            int most = read_byte(obs, in, base + offsetof(ObservationGlobals, most_played_hand));
-            value = act2f(state_embed[(STATE_LOCK_ROW + (most < HAND_COUNT ? most : HAND_COUNT)) * 8 + local - OFF_MOST_PLAYED]);
-        } else if (local < OFF_LOCK_EMBED) {
-            int last = read_byte(obs, in, base + offsetof(ObservationGlobals, last_hand_type));
-            value = act2f(state_embed[(STATE_LOCK_ROW + (last < HAND_COUNT ? last : HAND_COUNT)) * 8 + local - OFF_LAST_HAND]);
-        } else if (local < OFF_PLAYED_HANDS) {
-            int lock_raw = read_byte(obs, in, base + offsetof(ObservationGlobals, blind_only_hand));
-            value = act2f(state_embed[(STATE_LOCK_ROW + (lock_raw < HAND_COUNT ? lock_raw : HAND_COUNT)) * 8 + local - OFF_LOCK_EMBED]);
-        } else if (local < OFF_PLANET_USAGE) {
-            int d = local - OFF_PLAYED_HANDS;
-            uint32_t m = read_u16(obs, in, base + offsetof(ObservationGlobals, blind_hands_mask)) & 0x0FFFu;
-            float sum = 0.0f;
-            while (m) {
-                int h = ctz32(m);
-                m &= m - 1;
-                sum += act2f(state_embed[(STATE_PLAYED_HAND_ROW + h) * 8 + d]);
-            }
-            value = sum;
-        } else if (local < OFF_SKIP_EMBED) {
-            int d = local - OFF_PLANET_USAGE;
-            uint32_t m = read_u16(obs, in, base + offsetof(ObservationGlobals, planet_usage_mask)) & 0x0FFFu;
-            float sum = 0.0f;
-            while (m) {
-                int h = ctz32(m);
-                m &= m - 1;
-                sum += act2f(state_embed[(STATE_PLANET_HAND_ROW + h) * 8 + d]);
-            }
-            value = sum;
-        } else if (local < OFF_TAG_EMBED) {
-            int d = local - OFF_SKIP_EMBED;
-            int skip_mask = read_byte(obs, in, base + offsetof(ObservationGlobals, blind_skipped_mask));
-            float sum = 0.0f;
-            for (int s = 0; s < 3; ++s)
-                if ((skip_mask >> s) & 1) sum += act2f(state_embed[(STATE_SKIP_ROW + s) * 8 + d]);
-            value = sum;
-        } else if (local < OFF_BLIND_TAGS) {
-            int atag = read_byte(obs, in, base + offsetof(ObservationGlobals, active_tag));
-            value = act2f(state_embed[(STATE_TAG_ROW + (atag < TAG_COUNT ? atag : 0)) * 8 + local - OFF_TAG_EMBED]);
-        } else if (local < OFF_ANCIENT_SUIT) {
-            int item = (local - OFF_BLIND_TAGS) >> 2, d = (local - OFF_BLIND_TAGS) & 3;
-            int tag = read_byte(obs, in, base + offsetof(ObservationGlobals, blind_tags) + item);
-            value = act2f(state_embed[(STATE_TAG_ROW + (tag < TAG_COUNT ? tag : 0)) * 8 + d]);
-        } else if (local < OFF_IDOL_RANK) {
-            int suit = read_byte(obs, in, base + offsetof(ObservationGlobals, ancient_suit));
-            value = act2f(state_embed[(STATE_SUIT_ROW + (suit < 4 ? suit : 0)) * 8 + local - OFF_ANCIENT_SUIT]);
-        } else if (local < OFF_IDOL_SUIT) {
-            int rank = read_byte(obs, in, base + offsetof(ObservationGlobals, idol_rank));
-            value = act2f(state_embed[(STATE_RANK_ROW + (rank < 15 ? rank : 0)) * 8 + local - OFF_IDOL_RANK]);
-        } else if (local < OFF_MAIL_RANK) {
-            int suit = read_byte(obs, in, base + offsetof(ObservationGlobals, idol_suit));
-            value = act2f(state_embed[(STATE_SUIT_ROW + (suit < 4 ? suit : 0)) * 8 + local - OFF_IDOL_SUIT]);
-        } else if (local < OFF_CASTLE_SUIT) {
-            int rank = read_byte(obs, in, base + offsetof(ObservationGlobals, mail_rank));
-            value = act2f(state_embed[(STATE_RANK_ROW + (rank < 15 ? rank : 0)) * 8 + local - OFF_MAIL_RANK]);
-        } else if (local < OFF_ORBITAL) {
-            int suit = read_byte(obs, in, base + offsetof(ObservationGlobals, castle_suit));
-            value = act2f(state_embed[(STATE_SUIT_ROW + (suit < 4 ? suit : 0)) * 8 + local - OFF_CASTLE_SUIT]);
-        } else if (local < OFF_SCALARS) {
-            int item = (local - OFF_ORBITAL) >> 3, d = (local - OFF_ORBITAL) & 7;
-            int hand = read_byte(obs, in, base + offsetof(ObservationGlobals, orbital_hands) + item);
-            value = act2f(state_embed[(STATE_LOCK_ROW + (hand < HAND_COUNT ? hand : HAND_COUNT)) * 8 + d]);
-        } else {
-            value = global_scalar_value(obs, in, base, local - OFF_SCALARS);
-        }
+        float value = read_global_feature<float>(obs, in, base, state_embed, local, deck, blind, boss, voucher,
+                                                   tarot, pending);
         pooled[(int64_t)b * TOTAL + OFF_GLOBALS + local] = f2act(value);
     }
 }
@@ -1084,81 +1263,16 @@ __global__ void __launch_bounds__(Threads, 4) encode_tokens_kernel(
         int suit = playing ? id & 0xFF : 0;
         bool visible_rs = playing && !(flags & PUBLIC_CARD_FACEDOWN) && enh != ENHANCEMENT_STONE && rank >= 2 && rank <= 14;
 
-        float z = act2f(token_b[lane]) + act2f(token_embed[(TOKEN_ZONE_ROW + sec) * TOKEN_DIM + lane]);
-        if (playing) {
-            if (visible_rs) {
-                float r_emb = act2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + lane]);
-                float s_emb = act2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + lane]);
-                z += r_emb + s_emb + r_emb * s_emb;
-            }
-        } else {
-            z += act2f(token_embed[(TOKEN_CENTER_ROW + id) * TOKEN_DIM + lane]);
+        float z = act2f(token_b[lane]);
+        if (playing && visible_rs) {
+            float r_emb = act2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + lane]);
+            float s_emb = act2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + lane]);
+            z += r_emb + s_emb + r_emb * s_emb;
         }
         int kind = entity_kind(playing, id, d_CONSUMABLE_SIGNATURES);
-        if (sec == ZONE_HAND) {
-            z += act2f(token_embed[(TOKEN_HAND_POS_ROW + local) * TOKEN_DIM + lane]);
-            if (visible_rs) {
-                int rank_count = min((int)s_hand_counts[rank - 2], 5);
-                int suit_count = min((int)s_hand_counts[13 + suit], 5);
-                int run_length = (int)s_hand_counts[17 + rank - 2];
-                uint16_t sm = ((uint16_t)s_hand_counts[30] | ((uint16_t)s_hand_counts[31] << 8)) & 0xFFE0u;
-                z += act2f(token_embed[(TOKEN_RANK_COUNT_ROW + rank_count) * TOKEN_DIM + lane]);
-                z += act2f(token_embed[(TOKEN_SUIT_COUNT_ROW + suit_count) * TOKEN_DIM + lane]);
-                z += act2f(token_embed[(TOKEN_RUN_LENGTH_ROW + run_length) * TOKEN_DIM + lane]);
-                for (int R = 5; R <= 14; ++R)
-                    if ((sm & (1u << R)) && ((rank >= R - 4 && rank <= R) || (rank == 14 && R == 5)))
-                        z += act2f(token_embed[(TOKEN_STRAIGHT_ANCHOR_ROW + (R - 5)) * TOKEN_DIM + lane]);
-            }
-        } else if (sec == ZONE_JOKER) {
-            z += act2f(token_embed[(TOKEN_JOKER_POS_ROW + local) * TOKEN_DIM + lane]);
-        } else if (sec == ZONE_CONSUMABLE) {
-            z += act2f(token_embed[(TOKEN_CONSUMABLE_POS_ROW + local) * TOKEN_DIM + lane]);
-        }
-        if (!playing && id >= 0 && id < CENTER_COUNT) {
-            if (kind == 2) {
-                const ConsumableSignature* csig = &d_CONSUMABLE_SIGNATURES[id];
-                z += act2f(token_embed[(TOKEN_CONSUMABLE_CLASS_ROW + consumable_class((uint16_t)id)) * TOKEN_DIM + lane]);
-                if (csig->kind < 20) z += act2f(token_embed[(TOKEN_CONS_KIND_ROW + csig->kind) * TOKEN_DIM + lane]);
-                if (csig->target_effect == TARGET_SUIT && csig->target_value < 4)
-                    z += act2f(token_embed[(TOKEN_SUIT_ROW + csig->target_value) * TOKEN_DIM + lane]);
-                else if (csig->target_effect == TARGET_ENHANCEMENT && csig->target_value > 0 && csig->target_value < 9)
-                    z += act2f(token_embed[(TOKEN_ENH_ROW + csig->target_value) * TOKEN_DIM + lane]);
-                else if (csig->target_effect == TARGET_SEAL && csig->target_value > 0 && csig->target_value < 5)
-                    z += act2f(token_embed[(TOKEN_SEAL_ROW + csig->target_value) * TOKEN_DIM + lane]);
-                else if (csig->kind == CONS_PLANET && csig->planet_hand < HAND_COUNT)
-                    z += act2f(token_embed[(TOKEN_HAND_TYPE_ROW + csig->planet_hand) * TOKEN_DIM + lane]);
-            } else if (kind == 1) {
-                const JokerSignature* jsig = &d_JOKER_SIGNATURES[id];
-                if (jsig->trigger < 7) z += act2f(token_embed[(TOKEN_JOKER_TRIG_ROW + jsig->trigger) * TOKEN_DIM + lane]);
-                if (jsig->condition < 11) z += act2f(token_embed[(TOKEN_JOKER_COND_ROW + jsig->condition) * TOKEN_DIM + lane]);
-                if (jsig->scale < 18) z += act2f(token_embed[(TOKEN_JOKER_SCALE_ROW + jsig->scale) * TOKEN_DIM + lane]);
-                if (jsig->rule < 6) z += act2f(token_embed[(TOKEN_JOKER_RULE_ROW + jsig->rule) * TOKEN_DIM + lane]);
-                if (jsig->condition == SIG_COND_SUIT && jsig->cond_value < 4)
-                    z += act2f(token_embed[(TOKEN_SUIT_ROW + jsig->cond_value) * TOKEN_DIM + lane]);
-                else if (jsig->condition == SIG_COND_RANK && jsig->cond_value >= 2 && jsig->cond_value <= 14)
-                    z += act2f(token_embed[(TOKEN_RANK_ROW + jsig->cond_value) * TOKEN_DIM + lane]);
-                else if (jsig->condition == SIG_COND_RANK_SET && (jsig->rank_mask & 0x1FFFu)) {
-                    uint32_t rm = jsig->rank_mask & 0x1FFFu;
-                    float inv_rm = 1.0f / (float)popcnt64(rm);
-                    while (rm) {
-                        int r = ctz32(rm);
-                        rm &= rm - 1;
-                        z += inv_rm * act2f(token_embed[(TOKEN_RANK_ROW + r + 2) * TOKEN_DIM + lane]);
-                    }
-                } else if (jsig->condition == SIG_COND_HAND_TYPE && jsig->cond_value < HAND_COUNT)
-                    z += act2f(token_embed[(TOKEN_HAND_TYPE_ROW + jsig->cond_value) * TOKEN_DIM + lane]);
-                else if (jsig->condition == SIG_COND_ENHANCEMENT && jsig->cond_value > 0 && jsig->cond_value < 9)
-                    z += act2f(token_embed[(TOKEN_ENH_ROW + jsig->cond_value) * TOKEN_DIM + lane]);
-                if (id == CENTER_J_TODO_LIST && state0 >= 0 && state0 < HAND_COUNT)
-                    z += act2f(token_embed[(TOKEN_HAND_TYPE_ROW + state0) * TOKEN_DIM + lane]);
-            }
-        }
-        if (enh > 0 && enh < 9) z += act2f(token_embed[(TOKEN_ENH_ROW + enh) * TOKEN_DIM + lane]);
-        if (ed > 0 && ed < 5) z += act2f(token_embed[(TOKEN_ED_ROW + ed) * TOKEN_DIM + lane]);
-        if (seal > 0 && seal < 5) z += act2f(token_embed[(TOKEN_SEAL_ROW + seal) * TOKEN_DIM + lane]);
-#pragma unroll
-        for (int f = 0; f < CARD_FLAG_ROWS; ++f)
-            if ((flags >> f) & 1) z += act2f(token_embed[(TOKEN_FLAG_ROW + f) * TOKEN_DIM + lane]);
+        emit_token_embed_terms<float>(
+            sec, local, playing != 0, id, enh, ed, seal, flags, state0, rank, suit, visible_rs, kind,
+            s_hand_counts, d_CONSUMABLE_SIGNATURES, d_JOKER_SIGNATURES, FwdEmitAct{token_embed, lane, z});
         int tw_row = (kind * TOKEN_DIM + lane) * RAW_DIM;
 #pragma unroll
         for (int k = 0; k < RAW_DIM; ++k) z += act2f(token_w[tw_row + k]) * s_raw[warp][k];
@@ -1190,29 +1304,7 @@ __global__ void __launch_bounds__(Threads, 4) encode_tokens_kernel(
     int special_count = read_u16(obs, in, offsetof(Observation, counts) + offsetof(ObservationCounts, special_count));
     for (int special = warp; special < special_count; special += TOKEN_WARPS) {
         int rank = 0, suit = 0, enh = 0, ed = 0, seal = 0, flags = 0, location = 0;
-        if (lane == 0) {
-            int offset = offsetof(Observation, specials) + special * (int)sizeof(DeckCardView);
-            int attr = read_u16(obs, in, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, attributes));
-            rank = attr & 15;
-            suit = (attr >> 4) & 3;
-            enh = (attr >> 6) & 15;
-            ed = (attr >> 10) & 7;
-            seal = (attr >> 13) & 7;
-            flags = read_byte(obs, in, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, flags));
-            int perma = (int16_t)read_u16(obs, in, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, perma_bonus));
-            location = read_byte(obs, in, offset + offsetof(DeckCardView, location));
-            assert(location < 2);
-            for (int k = 0; k < RAW_DIM; ++k) s_raw[warp][k] = 0.0f;
-            s_raw[warp][0] = (float)rank / 14.0f;
-            s_raw[warp][1] = (float)suit / 3.0f;
-            s_raw[warp][2] = (float)enh / 8.0f;
-            s_raw[warp][3] = (float)ed / 4.0f;
-            s_raw[warp][4] = (float)seal / 4.0f;
-            s_raw[warp][5] = (float)flags / 127.0f;
-            s_raw[warp][7] = 1.0f;
-            s_raw[warp][24] = (float)perma / (fabsf((float)perma) + 10.0f);
-            s_raw[warp][25] = (float)perma / 100.0f;
-        }
+        if (lane == 0) fill_special_raw(obs, in, special, s_raw[warp], rank, suit, enh, ed, seal, flags, location);
         rank = SHFL_IDX(rank, 0);
         suit = SHFL_IDX(suit, 0);
         enh = SHFL_IDX(enh, 0);
@@ -1222,14 +1314,8 @@ __global__ void __launch_bounds__(Threads, 4) encode_tokens_kernel(
         location = SHFL_IDX(location, 0);
         float rv = act2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + lane]);
         float sv = act2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + lane]);
-        float z = act2f(token_b[lane]) + act2f(token_embed[(TOKEN_ZONE_ROW + SPECIAL_ZONE) * TOKEN_DIM + lane]) +
-                  act2f(token_embed[(TOKEN_LOCATION_ROW + location) * TOKEN_DIM + lane]) + rv + sv + rv * sv;
-        if (enh > 0 && enh < 9) z += act2f(token_embed[(TOKEN_ENH_ROW + enh) * TOKEN_DIM + lane]);
-        if (ed > 0 && ed < 5) z += act2f(token_embed[(TOKEN_ED_ROW + ed) * TOKEN_DIM + lane]);
-        if (seal > 0 && seal < 5) z += act2f(token_embed[(TOKEN_SEAL_ROW + seal) * TOKEN_DIM + lane]);
-#pragma unroll
-        for (int f = 0; f < CARD_FLAG_ROWS; ++f)
-            if ((flags >> f) & 1) z += act2f(token_embed[(TOKEN_FLAG_ROW + f) * TOKEN_DIM + lane]);
+        float z = act2f(token_b[lane]) + rv + sv + rv * sv;
+        emit_special_embed_terms(location, enh, ed, seal, flags, FwdEmitAct{token_embed, lane, z});
 #pragma unroll
         for (int k = 0; k < RAW_DIM; ++k) z += act2f(token_w[lane * RAW_DIM + k]) * s_raw[warp][k];
         s_special_sum[warp][lane] += fmaxf(z, 0.0f);
@@ -1485,82 +1571,16 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
         uint32_t rmask = (uint32_t)relu_mask[(int64_t)b * KEY_CAP + slot];
         if (((rmask >> d) & 1u) == 0 || g == 0.0f) continue;
 
-        ba_fxp_atomic_add(&token_embed_acc[(TOKEN_ZONE_ROW + zone) * TOKEN_DIM + d], g);
-        if (is_playing) {
-            if (visible_rs) {
-                float r_emb = act2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d]);
-                float s_emb = act2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d]);
-                ba_fxp_atomic_add(&token_embed_acc[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d], g * (1.0f + s_emb));
-                ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d], g * (1.0f + r_emb));
-            }
-        } else {
-            ba_fxp_atomic_add(&token_embed_acc[(TOKEN_CENTER_ROW + id) * TOKEN_DIM + d], g);
+        if (is_playing && visible_rs) {
+            float r_emb = act2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d]);
+            float s_emb = act2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d]);
+            ba_fxp_atomic_add(&token_embed_acc[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d], g * (1.0f + s_emb));
+            ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d], g * (1.0f + r_emb));
         }
         int kind = entity_kind(is_playing, id, d_CONSUMABLE_SIGNATURES);
-        if (sec == ZONE_HAND) {
-            ba_fxp_atomic_add(&token_embed_acc[(TOKEN_HAND_POS_ROW + local) * TOKEN_DIM + d], g);
-            if (visible_rs) {
-                int rank_count = min((int)s_hand_counts[rank - 2], 5);
-                int suit_count = min((int)s_hand_counts[13 + suit], 5);
-                int run_length = (int)s_hand_counts[17 + rank - 2];
-                ba_fxp_atomic_add(&token_embed_acc[(TOKEN_RANK_COUNT_ROW + rank_count) * TOKEN_DIM + d], g);
-                ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SUIT_COUNT_ROW + suit_count) * TOKEN_DIM + d], g);
-                ba_fxp_atomic_add(&token_embed_acc[(TOKEN_RUN_LENGTH_ROW + run_length) * TOKEN_DIM + d], g);
-                uint16_t sm = ((uint16_t)s_hand_counts[30] | ((uint16_t)s_hand_counts[31] << 8)) & 0xFFE0u;
-                for (int R = 5; R <= 14; ++R)
-                    if ((sm & (1u << R)) && ((rank >= R - 4 && rank <= R) || (rank == 14 && R == 5)))
-                        ba_fxp_atomic_add(&token_embed_acc[(TOKEN_STRAIGHT_ANCHOR_ROW + (R - 5)) * TOKEN_DIM + d], g);
-            }
-        } else if (sec == ZONE_JOKER) {
-            ba_fxp_atomic_add(&token_embed_acc[(TOKEN_JOKER_POS_ROW + local) * TOKEN_DIM + d], g);
-        } else if (sec == ZONE_CONSUMABLE) {
-            ba_fxp_atomic_add(&token_embed_acc[(TOKEN_CONSUMABLE_POS_ROW + local) * TOKEN_DIM + d], g);
-        }
-        if (!is_playing && id >= 0 && id < CENTER_COUNT) {
-            if (kind == 2) {
-                const ConsumableSignature* csig = &d_CONSUMABLE_SIGNATURES[id];
-                ba_fxp_atomic_add(&token_embed_acc[(TOKEN_CONSUMABLE_CLASS_ROW + consumable_class((uint16_t)id)) * TOKEN_DIM + d], g);
-                if (csig->kind < 20) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_CONS_KIND_ROW + csig->kind) * TOKEN_DIM + d], g);
-                if (csig->target_effect == TARGET_SUIT && csig->target_value < 4)
-                    ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SUIT_ROW + csig->target_value) * TOKEN_DIM + d], g);
-                else if (csig->target_effect == TARGET_ENHANCEMENT && csig->target_value > 0 && csig->target_value < 9)
-                    ba_fxp_atomic_add(&token_embed_acc[(TOKEN_ENH_ROW + csig->target_value) * TOKEN_DIM + d], g);
-                else if (csig->target_effect == TARGET_SEAL && csig->target_value > 0 && csig->target_value < 5)
-                    ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SEAL_ROW + csig->target_value) * TOKEN_DIM + d], g);
-                else if (csig->kind == CONS_PLANET && csig->planet_hand < HAND_COUNT)
-                    ba_fxp_atomic_add(&token_embed_acc[(TOKEN_HAND_TYPE_ROW + csig->planet_hand) * TOKEN_DIM + d], g);
-            } else if (kind == 1) {
-                const JokerSignature* jsig = &d_JOKER_SIGNATURES[id];
-                if (jsig->trigger < 7) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_JOKER_TRIG_ROW + jsig->trigger) * TOKEN_DIM + d], g);
-                if (jsig->condition < 11) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_JOKER_COND_ROW + jsig->condition) * TOKEN_DIM + d], g);
-                if (jsig->scale < 18) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_JOKER_SCALE_ROW + jsig->scale) * TOKEN_DIM + d], g);
-                if (jsig->rule < 6) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_JOKER_RULE_ROW + jsig->rule) * TOKEN_DIM + d], g);
-                if (jsig->condition == SIG_COND_SUIT && jsig->cond_value < 4)
-                    ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SUIT_ROW + jsig->cond_value) * TOKEN_DIM + d], g);
-                else if (jsig->condition == SIG_COND_RANK && jsig->cond_value >= 2 && jsig->cond_value <= 14)
-                    ba_fxp_atomic_add(&token_embed_acc[(TOKEN_RANK_ROW + jsig->cond_value) * TOKEN_DIM + d], g);
-                else if (jsig->condition == SIG_COND_RANK_SET && (jsig->rank_mask & 0x1FFFu)) {
-                    uint32_t rm = jsig->rank_mask & 0x1FFFu;
-                    float gr = g / (float)popcnt64(rm);
-                    while (rm) {
-                        int r = ctz32(rm);
-                        rm &= rm - 1;
-                        ba_fxp_atomic_add(&token_embed_acc[(TOKEN_RANK_ROW + r + 2) * TOKEN_DIM + d], gr);
-                    }
-                } else if (jsig->condition == SIG_COND_HAND_TYPE && jsig->cond_value < HAND_COUNT)
-                    ba_fxp_atomic_add(&token_embed_acc[(TOKEN_HAND_TYPE_ROW + jsig->cond_value) * TOKEN_DIM + d], g);
-                else if (jsig->condition == SIG_COND_ENHANCEMENT && jsig->cond_value > 0 && jsig->cond_value < 9)
-                    ba_fxp_atomic_add(&token_embed_acc[(TOKEN_ENH_ROW + jsig->cond_value) * TOKEN_DIM + d], g);
-                if (id == CENTER_J_TODO_LIST && state0 >= 0 && state0 < HAND_COUNT)
-                    ba_fxp_atomic_add(&token_embed_acc[(TOKEN_HAND_TYPE_ROW + state0) * TOKEN_DIM + d], g);
-            }
-        }
-        if (enh > 0 && enh < 9) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_ENH_ROW + enh) * TOKEN_DIM + d], g);
-        if (ed > 0 && ed < 5) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_ED_ROW + ed) * TOKEN_DIM + d], g);
-        if (seal > 0 && seal < 5) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SEAL_ROW + seal) * TOKEN_DIM + d], g);
-#pragma unroll
-        for (int f = 0; f < CARD_FLAG_ROWS; ++f)
-            if ((flags >> f) & 1) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_FLAG_ROW + f) * TOKEN_DIM + d], g);
+        emit_token_embed_terms<float>(
+            zone, local, is_playing != 0, id, enh, ed, seal, flags, state0, rank, suit, visible_rs, kind,
+            s_hand_counts, d_CONSUMABLE_SIGNATURES, d_JOKER_SIGNATURES, BwdEmitDev{token_embed_acc, d, g});
         part_b += g;
         if (kind == 0) {
 #pragma unroll
@@ -1577,29 +1597,7 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
     int special_count = read_u16(obs, in, offsetof(Observation, counts) + offsetof(ObservationCounts, special_count));
     for (int special = warp; special < special_count; special += TOKEN_WARPS) {
         int rank = 0, suit = 0, enh = 0, ed = 0, seal = 0, flags = 0, location = 0;
-        if (lane == 0) {
-            int offset = offsetof(Observation, specials) + special * (int)sizeof(DeckCardView);
-            int attr = read_u16(obs, in, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, attributes));
-            rank = attr & 15;
-            suit = (attr >> 4) & 3;
-            enh = (attr >> 6) & 15;
-            ed = (attr >> 10) & 7;
-            seal = (attr >> 13) & 7;
-            flags = read_byte(obs, in, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, flags));
-            int perma = (int16_t)read_u16(obs, in, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, perma_bonus));
-            location = read_byte(obs, in, offset + offsetof(DeckCardView, location));
-            assert(location < 2);
-            for (int k = 0; k < RAW_DIM; ++k) raw[warp][k] = 0.0f;
-            raw[warp][0] = (float)rank / 14.0f;
-            raw[warp][1] = (float)suit / 3.0f;
-            raw[warp][2] = (float)enh / 8.0f;
-            raw[warp][3] = (float)ed / 4.0f;
-            raw[warp][4] = (float)seal / 4.0f;
-            raw[warp][5] = (float)flags / 127.0f;
-            raw[warp][7] = 1.0f;
-            raw[warp][24] = (float)perma / (fabsf((float)perma) + 10.0f);
-            raw[warp][25] = (float)perma / 100.0f;
-        }
+        if (lane == 0) fill_special_raw(obs, in, special, raw[warp], rank, suit, enh, ed, seal, flags, location);
         rank = SHFL_IDX(rank, 0);
         suit = SHFL_IDX(suit, 0);
         enh = SHFL_IDX(enh, 0);
@@ -1609,28 +1607,16 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
         location = SHFL_IDX(location, 0);
         float rv = act2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d]);
         float sv = act2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d]);
-        float z = act2f(token_b[d]) + act2f(token_embed[(TOKEN_ZONE_ROW + SPECIAL_ZONE) * TOKEN_DIM + d]) +
-                  act2f(token_embed[(TOKEN_LOCATION_ROW + location) * TOKEN_DIM + d]) + rv + sv + rv * sv;
-        if (enh > 0 && enh < 9) z += act2f(token_embed[(TOKEN_ENH_ROW + enh) * TOKEN_DIM + d]);
-        if (ed > 0 && ed < 5) z += act2f(token_embed[(TOKEN_ED_ROW + ed) * TOKEN_DIM + d]);
-        if (seal > 0 && seal < 5) z += act2f(token_embed[(TOKEN_SEAL_ROW + seal) * TOKEN_DIM + d]);
-#pragma unroll
-        for (int f = 0; f < CARD_FLAG_ROWS; ++f)
-            if ((flags >> f) & 1) z += act2f(token_embed[(TOKEN_FLAG_ROW + f) * TOKEN_DIM + d]);
+        float z = act2f(token_b[d]) + rv + sv + rv * sv;
+        emit_special_embed_terms(location, enh, ed, seal, flags,
+                                 [&](int row) { z += act2f(token_embed[row * TOKEN_DIM + d]); });
 #pragma unroll
         for (int k = 0; k < RAW_DIM; ++k) z += act2f(token_w[d * RAW_DIM + k]) * raw[warp][k];
         float g = d_pooled[(int64_t)b * TOTAL + OFF_SPECIAL + d] / 16.0f;
         if (z <= 0.0f || g == 0.0f) continue;
-        ba_fxp_atomic_add(&token_embed_acc[(TOKEN_ZONE_ROW + SPECIAL_ZONE) * TOKEN_DIM + d], g);
-        ba_fxp_atomic_add(&token_embed_acc[(TOKEN_LOCATION_ROW + location) * TOKEN_DIM + d], g);
         ba_fxp_atomic_add(&token_embed_acc[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d], g * (1.0f + sv));
         ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d], g * (1.0f + rv));
-        if (enh > 0 && enh < 9) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_ENH_ROW + enh) * TOKEN_DIM + d], g);
-        if (ed > 0 && ed < 5) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_ED_ROW + ed) * TOKEN_DIM + d], g);
-        if (seal > 0 && seal < 5) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SEAL_ROW + seal) * TOKEN_DIM + d], g);
-#pragma unroll
-        for (int f = 0; f < CARD_FLAG_ROWS; ++f)
-            if ((flags >> f) & 1) ba_fxp_atomic_add(&token_embed_acc[(TOKEN_FLAG_ROW + f) * TOKEN_DIM + d], g);
+        emit_special_embed_terms(location, enh, ed, seal, flags, BwdEmitDev{token_embed_acc, d, g});
         part_b += g;
 #pragma unroll
         for (int k = 0; k < RAW_DIM; ++k)
@@ -1711,82 +1697,9 @@ static void balatro_enc_host_fwd(const std::vector<const double*>& in, const std
                                : ((boss < 31) ? blind_sig_value(&h_BLIND_SIGNATURES[boss], l - 24) : 0.0f);
             pr[OFF_BLIND_SIG + l] = v;
         }
-        for (int local = 0; local < GLOBALS_FEATURES; ++local) {
-            double val = 0.0;
-            if (local < 48) {
-                int d = local & 7, row = local >> 3;
-                if (row == 0) val = se[(STATE_DECK_ROW + (deck < DECK_EMBED_ROWS ? deck : 0)) * 8 + d];
-                else if (row == 1) val = se[(STATE_BLIND_ROW + (blind < BLIND_COUNT ? blind : 0)) * 8 + d];
-                else if (row == 2) val = se[(STATE_BLIND_ROW + (boss < BLIND_COUNT ? boss : 0)) * 8 + d];
-                else if (row == 3) {
-                    int vi = (voucher >= CENTER_V_ANTIMATTER && voucher <= CENTER_V_WASTEFUL)
-                                 ? (voucher - CENTER_V_ANTIMATTER + 1) : 0;
-                    val = se[(STATE_VOUCHER_ROW + vi) * 8 + d];
-                } else if (row == 4) val = se[(STATE_TAROT_ROW + (tarot < CENTER_COUNT ? tarot : 0)) * 8 + d];
-                else val = se[(STATE_TAROT_ROW + (pending < CENTER_COUNT ? pending : 0)) * 8 + d];
-            } else if (local < OFF_MOST_PLAYED) {
-                val = (local - OFF_PHASE) == read_byte(obs, off, base + offsetof(ObservationGlobals, phase)) ? 1.0 : 0.0;
-            } else if (local < OFF_LAST_HAND) {
-                int h = read_byte(obs, off, base + offsetof(ObservationGlobals, most_played_hand));
-                val = se[(STATE_LOCK_ROW + (h < HAND_COUNT ? h : HAND_COUNT)) * 8 + local - OFF_MOST_PLAYED];
-            } else if (local < OFF_LOCK_EMBED) {
-                int h = read_byte(obs, off, base + offsetof(ObservationGlobals, last_hand_type));
-                val = se[(STATE_LOCK_ROW + (h < HAND_COUNT ? h : HAND_COUNT)) * 8 + local - OFF_LAST_HAND];
-            } else if (local < OFF_PLAYED_HANDS) {
-                int h = read_byte(obs, off, base + offsetof(ObservationGlobals, blind_only_hand));
-                val = se[(STATE_LOCK_ROW + (h < HAND_COUNT ? h : HAND_COUNT)) * 8 + local - OFF_LOCK_EMBED];
-            } else if (local < OFF_PLANET_USAGE) {
-                int d = local - OFF_PLAYED_HANDS;
-                uint32_t m = read_u16(obs, off, base + offsetof(ObservationGlobals, blind_hands_mask)) & 0x0FFFu;
-                while (m) {
-                    int h = ctz32(m);
-                    m &= m - 1;
-                    val += se[(STATE_PLAYED_HAND_ROW + h) * 8 + d];
-                }
-            } else if (local < OFF_SKIP_EMBED) {
-                int d = local - OFF_PLANET_USAGE;
-                uint32_t m = read_u16(obs, off, base + offsetof(ObservationGlobals, planet_usage_mask)) & 0x0FFFu;
-                while (m) {
-                    int h = ctz32(m);
-                    m &= m - 1;
-                    val += se[(STATE_PLANET_HAND_ROW + h) * 8 + d];
-                }
-            } else if (local < OFF_TAG_EMBED) {
-                int d = local - OFF_SKIP_EMBED;
-                int sm = read_byte(obs, off, base + offsetof(ObservationGlobals, blind_skipped_mask));
-                for (int s = 0; s < 3; ++s)
-                    if ((sm >> s) & 1) val += se[(STATE_SKIP_ROW + s) * 8 + d];
-            } else if (local < OFF_BLIND_TAGS) {
-                int at = read_byte(obs, off, base + offsetof(ObservationGlobals, active_tag));
-                val = se[(STATE_TAG_ROW + (at < TAG_COUNT ? at : 0)) * 8 + local - OFF_TAG_EMBED];
-            } else if (local < OFF_ANCIENT_SUIT) {
-                int item = (local - OFF_BLIND_TAGS) >> 2, d = (local - OFF_BLIND_TAGS) & 3;
-                int bt = read_byte(obs, off, base + offsetof(ObservationGlobals, blind_tags) + item);
-                val = se[(STATE_TAG_ROW + (bt < TAG_COUNT ? bt : 0)) * 8 + d];
-            } else if (local < OFF_IDOL_RANK) {
-                int s = read_byte(obs, off, base + offsetof(ObservationGlobals, ancient_suit));
-                val = se[(STATE_SUIT_ROW + (s < 4 ? s : 0)) * 8 + local - OFF_ANCIENT_SUIT];
-            } else if (local < OFF_IDOL_SUIT) {
-                int r = read_byte(obs, off, base + offsetof(ObservationGlobals, idol_rank));
-                val = se[(STATE_RANK_ROW + (r < 15 ? r : 0)) * 8 + local - OFF_IDOL_RANK];
-            } else if (local < OFF_MAIL_RANK) {
-                int s = read_byte(obs, off, base + offsetof(ObservationGlobals, idol_suit));
-                val = se[(STATE_SUIT_ROW + (s < 4 ? s : 0)) * 8 + local - OFF_IDOL_SUIT];
-            } else if (local < OFF_CASTLE_SUIT) {
-                int r = read_byte(obs, off, base + offsetof(ObservationGlobals, mail_rank));
-                val = se[(STATE_RANK_ROW + (r < 15 ? r : 0)) * 8 + local - OFF_MAIL_RANK];
-            } else if (local < OFF_ORBITAL) {
-                int s = read_byte(obs, off, base + offsetof(ObservationGlobals, castle_suit));
-                val = se[(STATE_SUIT_ROW + (s < 4 ? s : 0)) * 8 + local - OFF_CASTLE_SUIT];
-            } else if (local < OFF_SCALARS) {
-                int item = (local - OFF_ORBITAL) >> 3, d = (local - OFF_ORBITAL) & 7;
-                int h = read_byte(obs, off, base + offsetof(ObservationGlobals, orbital_hands) + item);
-                val = se[(STATE_LOCK_ROW + (h < HAND_COUNT ? h : HAND_COUNT)) * 8 + d];
-            } else {
-                val = global_scalar_value(obs, off, base, local - OFF_SCALARS);
-            }
-            pr[OFF_GLOBALS + local] = val;
-        }
+        for (int local = 0; local < GLOBALS_FEATURES; ++local)
+            pr[OFF_GLOBALS + local] = read_global_feature<double>(obs, off, base, se, local, deck, blind, boss,
+                                                                    voucher, tarot, pending);
 
         int counts[POOL_SECTIONS];
         live_counts(obs, off, counts);
@@ -1820,78 +1733,16 @@ static void balatro_enc_host_fwd(const std::vector<const double*>& in, const std
             int us = unpooled_slot(sec, local);
             uint32_t rmask = 0;
             for (int d = 0; d < TOKEN_DIM; ++d) {
-                double z = tb[d] + te[(TOKEN_ZONE_ROW + sec) * TOKEN_DIM + d];
-                if (info.playing) {
-                    if (visible_rs) {
-                        double re = te[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d];
-                        double se = te[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d];
-                        z += re + se + re * se;
-                    }
-                } else {
-                    z += te[(TOKEN_CENTER_ROW + info.id) * TOKEN_DIM + d];
+                double z = tb[d];
+                if (info.playing && visible_rs) {
+                    double re = te[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d];
+                    double se = te[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d];
+                    z += re + se + re * se;
                 }
-                if (sec == ZONE_HAND) {
-                    z += te[(TOKEN_HAND_POS_ROW + local) * TOKEN_DIM + d];
-                    if (visible_rs) {
-                        int rc = std::min((int)hc[rank - 2], 5), sc = std::min((int)hc[13 + suit], 5);
-                        int rl = hc[17 + rank - 2];
-                        uint16_t sm = ((uint16_t)hc[30] | ((uint16_t)hc[31] << 8)) & 0xFFE0u;
-                        z += te[(TOKEN_RANK_COUNT_ROW + rc) * TOKEN_DIM + d];
-                        z += te[(TOKEN_SUIT_COUNT_ROW + sc) * TOKEN_DIM + d];
-                        z += te[(TOKEN_RUN_LENGTH_ROW + rl) * TOKEN_DIM + d];
-                        for (int R = 5; R <= 14; ++R)
-                            if ((sm & (1u << R)) && ((rank >= R - 4 && rank <= R) || (rank == 14 && R == 5)))
-                                z += te[(TOKEN_STRAIGHT_ANCHOR_ROW + (R - 5)) * TOKEN_DIM + d];
-                    }
-                } else if (sec == ZONE_JOKER) {
-                    z += te[(TOKEN_JOKER_POS_ROW + local) * TOKEN_DIM + d];
-                } else if (sec == ZONE_CONSUMABLE) {
-                    z += te[(TOKEN_CONSUMABLE_POS_ROW + local) * TOKEN_DIM + d];
-                }
-                if (!info.playing && info.id >= 0 && info.id < CENTER_COUNT) {
-                    if (kind == 2) {
-                        const ConsumableSignature* csig = &CONSUMABLE_SIGNATURES[info.id];
-                        z += te[(TOKEN_CONSUMABLE_CLASS_ROW + consumable_class((uint16_t)info.id)) * TOKEN_DIM + d];
-                        if (csig->kind < 20) z += te[(TOKEN_CONS_KIND_ROW + csig->kind) * TOKEN_DIM + d];
-                        if (csig->target_effect == TARGET_SUIT && csig->target_value < 4)
-                            z += te[(TOKEN_SUIT_ROW + csig->target_value) * TOKEN_DIM + d];
-                        else if (csig->target_effect == TARGET_ENHANCEMENT && csig->target_value > 0 && csig->target_value < 9)
-                            z += te[(TOKEN_ENH_ROW + csig->target_value) * TOKEN_DIM + d];
-                        else if (csig->target_effect == TARGET_SEAL && csig->target_value > 0 && csig->target_value < 5)
-                            z += te[(TOKEN_SEAL_ROW + csig->target_value) * TOKEN_DIM + d];
-                        else if (csig->kind == CONS_PLANET && csig->planet_hand < HAND_COUNT)
-                            z += te[(TOKEN_HAND_TYPE_ROW + csig->planet_hand) * TOKEN_DIM + d];
-                    } else if (kind == 1) {
-                        const JokerSignature* jsig = &JOKER_SIGNATURES[info.id];
-                        if (jsig->trigger < 7) z += te[(TOKEN_JOKER_TRIG_ROW + jsig->trigger) * TOKEN_DIM + d];
-                        if (jsig->condition < 11) z += te[(TOKEN_JOKER_COND_ROW + jsig->condition) * TOKEN_DIM + d];
-                        if (jsig->scale < 18) z += te[(TOKEN_JOKER_SCALE_ROW + jsig->scale) * TOKEN_DIM + d];
-                        if (jsig->rule < 6) z += te[(TOKEN_JOKER_RULE_ROW + jsig->rule) * TOKEN_DIM + d];
-                        if (jsig->condition == SIG_COND_SUIT && jsig->cond_value < 4)
-                            z += te[(TOKEN_SUIT_ROW + jsig->cond_value) * TOKEN_DIM + d];
-                        else if (jsig->condition == SIG_COND_RANK && jsig->cond_value >= 2 && jsig->cond_value <= 14)
-                            z += te[(TOKEN_RANK_ROW + jsig->cond_value) * TOKEN_DIM + d];
-                        else if (jsig->condition == SIG_COND_RANK_SET && (jsig->rank_mask & 0x1FFFu)) {
-                            uint32_t rm = jsig->rank_mask & 0x1FFFu;
-                            double inv_rm = 1.0 / (double)popcnt64(rm);
-                            while (rm) {
-                                int r = ctz32(rm);
-                                rm &= rm - 1;
-                                z += inv_rm * te[(TOKEN_RANK_ROW + r + 2) * TOKEN_DIM + d];
-                            }
-                        } else if (jsig->condition == SIG_COND_HAND_TYPE && jsig->cond_value < HAND_COUNT)
-                            z += te[(TOKEN_HAND_TYPE_ROW + jsig->cond_value) * TOKEN_DIM + d];
-                        else if (jsig->condition == SIG_COND_ENHANCEMENT && jsig->cond_value > 0 && jsig->cond_value < 9)
-                            z += te[(TOKEN_ENH_ROW + jsig->cond_value) * TOKEN_DIM + d];
-                        if (info.id == CENTER_J_TODO_LIST && info.state[0] >= 0 && info.state[0] < HAND_COUNT)
-                            z += te[(TOKEN_HAND_TYPE_ROW + info.state[0]) * TOKEN_DIM + d];
-                    }
-                }
-                if (info.enhancement > 0 && info.enhancement < 9) z += te[(TOKEN_ENH_ROW + info.enhancement) * TOKEN_DIM + d];
-                if (info.edition > 0 && info.edition < 5) z += te[(TOKEN_ED_ROW + info.edition) * TOKEN_DIM + d];
-                if (info.seal > 0 && info.seal < 5) z += te[(TOKEN_SEAL_ROW + info.seal) * TOKEN_DIM + d];
-                for (int f = 0; f < CARD_FLAG_ROWS; ++f)
-                    if ((info.flags >> f) & 1) z += te[(TOKEN_FLAG_ROW + f) * TOKEN_DIM + d];
+                emit_token_embed_terms<double>(
+                    sec, local, info.playing != 0, info.id, info.enhancement, info.edition, info.seal, info.flags,
+                    info.state[0], rank, suit, visible_rs, kind, hc, CONSUMABLE_SIGNATURES, JOKER_SIGNATURES,
+                    FwdEmitF64{te, d, z});
                 for (int k = 0; k < RAW_DIM; ++k) z += tw[(kind * TOKEN_DIM + d) * RAW_DIM + k] * (double)raw[k];
                 double tv = z > 0.0 ? z : 0.0;
                 if (tv > 0.0) rmask |= (1u << d);
@@ -1914,32 +1765,14 @@ static void balatro_enc_host_fwd(const std::vector<const double*>& in, const std
 
         int special_count = read_u16(obs, off, offsetof(Observation, counts) + offsetof(ObservationCounts, special_count));
         for (int sp = 0; sp < special_count; ++sp) {
-            int offset = offsetof(Observation, specials) + sp * (int)sizeof(DeckCardView);
-            int attr = read_u16(obs, off, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, attributes));
-            int rank = attr & 15, suit = (attr >> 4) & 3, enh = (attr >> 6) & 15, ed = (attr >> 10) & 7, seal = (attr >> 13) & 7;
-            int flags = read_byte(obs, off, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, flags));
-            int perma = (int16_t)read_u16(obs, off, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, perma_bonus));
-            int loc = read_byte(obs, off, offset + offsetof(DeckCardView, location));
-            float raw[RAW_DIM] = {};
-            raw[0] = (float)rank / 14.0f;
-            raw[1] = (float)suit / 3.0f;
-            raw[2] = (float)enh / 8.0f;
-            raw[3] = (float)ed / 4.0f;
-            raw[4] = (float)seal / 4.0f;
-            raw[5] = (float)flags / 127.0f;
-            raw[7] = 1.0f;
-            raw[24] = (float)perma / (fabsf((float)perma) + 10.0f);
-            raw[25] = (float)perma / 100.0f;
+            int rank, suit, enh, ed, seal, flags, loc;
+            float raw[RAW_DIM];
+            fill_special_raw(obs, off, sp, raw, rank, suit, enh, ed, seal, flags, loc);
             for (int d = 0; d < TOKEN_DIM; ++d) {
                 double rv = te[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d];
                 double sv = te[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d];
-                double z = tb[d] + te[(TOKEN_ZONE_ROW + SPECIAL_ZONE) * TOKEN_DIM + d] +
-                           te[(TOKEN_LOCATION_ROW + loc) * TOKEN_DIM + d] + rv + sv + rv * sv;
-                if (enh > 0 && enh < 9) z += te[(TOKEN_ENH_ROW + enh) * TOKEN_DIM + d];
-                if (ed > 0 && ed < 5) z += te[(TOKEN_ED_ROW + ed) * TOKEN_DIM + d];
-                if (seal > 0 && seal < 5) z += te[(TOKEN_SEAL_ROW + seal) * TOKEN_DIM + d];
-                for (int f = 0; f < CARD_FLAG_ROWS; ++f)
-                    if ((flags >> f) & 1) z += te[(TOKEN_FLAG_ROW + f) * TOKEN_DIM + d];
+                double z = tb[d] + rv + sv + rv * sv;
+                emit_special_embed_terms(loc, enh, ed, seal, flags, FwdEmitF64{te, d, z});
                 for (int k = 0; k < RAW_DIM; ++k) z += tw[d * RAW_DIM + k] * (double)raw[k];
                 if (z > 0.0) special_sum[d] += z;
             }
@@ -2074,79 +1907,16 @@ static void balatro_enc_host_bwd(const std::vector<const double*>& in, const std
                 if (us >= 0) g += dpr[OFF_SLOTS + us * TOKEN_DIM + d];
                 if (dk) g += dk[((int64_t)b * KEY_CAP + slot) * KEY_DIM + d];
                 if (((rmask >> d) & 1u) == 0 || g == 0.0) continue;
-                d_te[(TOKEN_ZONE_ROW + sec) * TOKEN_DIM + d] += g;
-                if (info.playing) {
-                    if (visible_rs) {
-                        double re = te[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d];
-                        double se = te[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d];
-                        d_te[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d] += g * (1.0 + se);
-                        d_te[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d] += g * (1.0 + re);
-                    }
-                } else {
-                    d_te[(TOKEN_CENTER_ROW + info.id) * TOKEN_DIM + d] += g;
+                if (info.playing && visible_rs) {
+                    double re = te[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d];
+                    double se = te[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d];
+                    d_te[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d] += g * (1.0 + se);
+                    d_te[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d] += g * (1.0 + re);
                 }
-                if (sec == ZONE_HAND) {
-                    d_te[(TOKEN_HAND_POS_ROW + local) * TOKEN_DIM + d] += g;
-                    if (visible_rs) {
-                        int rc = std::min((int)hc[rank - 2], 5), sc = std::min((int)hc[13 + suit], 5);
-                        int rl = hc[17 + rank - 2];
-                        uint16_t sm = ((uint16_t)hc[30] | ((uint16_t)hc[31] << 8)) & 0xFFE0u;
-                        d_te[(TOKEN_RANK_COUNT_ROW + rc) * TOKEN_DIM + d] += g;
-                        d_te[(TOKEN_SUIT_COUNT_ROW + sc) * TOKEN_DIM + d] += g;
-                        d_te[(TOKEN_RUN_LENGTH_ROW + rl) * TOKEN_DIM + d] += g;
-                        for (int R = 5; R <= 14; ++R)
-                            if ((sm & (1u << R)) && ((rank >= R - 4 && rank <= R) || (rank == 14 && R == 5)))
-                                d_te[(TOKEN_STRAIGHT_ANCHOR_ROW + (R - 5)) * TOKEN_DIM + d] += g;
-                    }
-                } else if (sec == ZONE_JOKER) {
-                    d_te[(TOKEN_JOKER_POS_ROW + local) * TOKEN_DIM + d] += g;
-                } else if (sec == ZONE_CONSUMABLE) {
-                    d_te[(TOKEN_CONSUMABLE_POS_ROW + local) * TOKEN_DIM + d] += g;
-                }
-                if (!info.playing && info.id >= 0 && info.id < CENTER_COUNT) {
-                    if (kind == 2) {
-                        const ConsumableSignature* csig = &CONSUMABLE_SIGNATURES[info.id];
-                        d_te[(TOKEN_CONSUMABLE_CLASS_ROW + consumable_class((uint16_t)info.id)) * TOKEN_DIM + d] += g;
-                        if (csig->kind < 20) d_te[(TOKEN_CONS_KIND_ROW + csig->kind) * TOKEN_DIM + d] += g;
-                        if (csig->target_effect == TARGET_SUIT && csig->target_value < 4)
-                            d_te[(TOKEN_SUIT_ROW + csig->target_value) * TOKEN_DIM + d] += g;
-                        else if (csig->target_effect == TARGET_ENHANCEMENT && csig->target_value > 0 && csig->target_value < 9)
-                            d_te[(TOKEN_ENH_ROW + csig->target_value) * TOKEN_DIM + d] += g;
-                        else if (csig->target_effect == TARGET_SEAL && csig->target_value > 0 && csig->target_value < 5)
-                            d_te[(TOKEN_SEAL_ROW + csig->target_value) * TOKEN_DIM + d] += g;
-                        else if (csig->kind == CONS_PLANET && csig->planet_hand < HAND_COUNT)
-                            d_te[(TOKEN_HAND_TYPE_ROW + csig->planet_hand) * TOKEN_DIM + d] += g;
-                    } else if (kind == 1) {
-                        const JokerSignature* jsig = &JOKER_SIGNATURES[info.id];
-                        if (jsig->trigger < 7) d_te[(TOKEN_JOKER_TRIG_ROW + jsig->trigger) * TOKEN_DIM + d] += g;
-                        if (jsig->condition < 11) d_te[(TOKEN_JOKER_COND_ROW + jsig->condition) * TOKEN_DIM + d] += g;
-                        if (jsig->scale < 18) d_te[(TOKEN_JOKER_SCALE_ROW + jsig->scale) * TOKEN_DIM + d] += g;
-                        if (jsig->rule < 6) d_te[(TOKEN_JOKER_RULE_ROW + jsig->rule) * TOKEN_DIM + d] += g;
-                        if (jsig->condition == SIG_COND_SUIT && jsig->cond_value < 4)
-                            d_te[(TOKEN_SUIT_ROW + jsig->cond_value) * TOKEN_DIM + d] += g;
-                        else if (jsig->condition == SIG_COND_RANK && jsig->cond_value >= 2 && jsig->cond_value <= 14)
-                            d_te[(TOKEN_RANK_ROW + jsig->cond_value) * TOKEN_DIM + d] += g;
-                        else if (jsig->condition == SIG_COND_RANK_SET && (jsig->rank_mask & 0x1FFFu)) {
-                            uint32_t rm = jsig->rank_mask & 0x1FFFu;
-                            double gr = g / (double)popcnt64(rm);
-                            while (rm) {
-                                int r = ctz32(rm);
-                                rm &= rm - 1;
-                                d_te[(TOKEN_RANK_ROW + r + 2) * TOKEN_DIM + d] += gr;
-                            }
-                        } else if (jsig->condition == SIG_COND_HAND_TYPE && jsig->cond_value < HAND_COUNT)
-                            d_te[(TOKEN_HAND_TYPE_ROW + jsig->cond_value) * TOKEN_DIM + d] += g;
-                        else if (jsig->condition == SIG_COND_ENHANCEMENT && jsig->cond_value > 0 && jsig->cond_value < 9)
-                            d_te[(TOKEN_ENH_ROW + jsig->cond_value) * TOKEN_DIM + d] += g;
-                        if (info.id == CENTER_J_TODO_LIST && info.state[0] >= 0 && info.state[0] < HAND_COUNT)
-                            d_te[(TOKEN_HAND_TYPE_ROW + info.state[0]) * TOKEN_DIM + d] += g;
-                    }
-                }
-                if (info.enhancement > 0 && info.enhancement < 9) d_te[(TOKEN_ENH_ROW + info.enhancement) * TOKEN_DIM + d] += g;
-                if (info.edition > 0 && info.edition < 5) d_te[(TOKEN_ED_ROW + info.edition) * TOKEN_DIM + d] += g;
-                if (info.seal > 0 && info.seal < 5) d_te[(TOKEN_SEAL_ROW + info.seal) * TOKEN_DIM + d] += g;
-                for (int f = 0; f < CARD_FLAG_ROWS; ++f)
-                    if ((info.flags >> f) & 1) d_te[(TOKEN_FLAG_ROW + f) * TOKEN_DIM + d] += g;
+                emit_token_embed_terms<double>(
+                    sec, local, info.playing != 0, info.id, info.enhancement, info.edition, info.seal, info.flags,
+                    info.state[0], rank, suit, visible_rs, kind, hc, CONSUMABLE_SIGNATURES, JOKER_SIGNATURES,
+                    BwdEmitF64{d_te, d, g});
                 d_tb[d] += g;
                 for (int k = 0; k < RAW_DIM; ++k) d_tw[(kind * TOKEN_DIM + d) * RAW_DIM + k] += g * (double)raw[k];
             }
@@ -2154,44 +1924,20 @@ static void balatro_enc_host_bwd(const std::vector<const double*>& in, const std
 
         int special_count = read_u16(obs, off, offsetof(Observation, counts) + offsetof(ObservationCounts, special_count));
         for (int sp = 0; sp < special_count; ++sp) {
-            int offset = offsetof(Observation, specials) + sp * (int)sizeof(DeckCardView);
-            int attr = read_u16(obs, off, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, attributes));
-            int rank = attr & 15, suit = (attr >> 4) & 3, enh = (attr >> 6) & 15, ed = (attr >> 10) & 7, seal = (attr >> 13) & 7;
-            int flags = read_byte(obs, off, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, flags));
-            int perma = (int16_t)read_u16(obs, off, offset + offsetof(DeckCardView, card) + offsetof(PlayingCardView, perma_bonus));
-            int loc = read_byte(obs, off, offset + offsetof(DeckCardView, location));
-            float raw[RAW_DIM] = {};
-            raw[0] = (float)rank / 14.0f;
-            raw[1] = (float)suit / 3.0f;
-            raw[2] = (float)enh / 8.0f;
-            raw[3] = (float)ed / 4.0f;
-            raw[4] = (float)seal / 4.0f;
-            raw[5] = (float)flags / 127.0f;
-            raw[7] = 1.0f;
-            raw[24] = (float)perma / (fabsf((float)perma) + 10.0f);
-            raw[25] = (float)perma / 100.0f;
+            int rank, suit, enh, ed, seal, flags, loc;
+            float raw[RAW_DIM];
+            fill_special_raw(obs, off, sp, raw, rank, suit, enh, ed, seal, flags, loc);
             for (int d = 0; d < TOKEN_DIM; ++d) {
                 double rv = te[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d];
                 double sv = te[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d];
-                double z = tb[d] + te[(TOKEN_ZONE_ROW + SPECIAL_ZONE) * TOKEN_DIM + d] +
-                           te[(TOKEN_LOCATION_ROW + loc) * TOKEN_DIM + d] + rv + sv + rv * sv;
-                if (enh > 0 && enh < 9) z += te[(TOKEN_ENH_ROW + enh) * TOKEN_DIM + d];
-                if (ed > 0 && ed < 5) z += te[(TOKEN_ED_ROW + ed) * TOKEN_DIM + d];
-                if (seal > 0 && seal < 5) z += te[(TOKEN_SEAL_ROW + seal) * TOKEN_DIM + d];
-                for (int f = 0; f < CARD_FLAG_ROWS; ++f)
-                    if ((flags >> f) & 1) z += te[(TOKEN_FLAG_ROW + f) * TOKEN_DIM + d];
+                double z = tb[d] + rv + sv + rv * sv;
+                emit_special_embed_terms(loc, enh, ed, seal, flags, FwdEmitF64{te, d, z});
                 for (int k = 0; k < RAW_DIM; ++k) z += tw[d * RAW_DIM + k] * (double)raw[k];
                 double g = dpr[OFF_SPECIAL + d] / 16.0;
                 if (z <= 0.0 || g == 0.0) continue;
-                d_te[(TOKEN_ZONE_ROW + SPECIAL_ZONE) * TOKEN_DIM + d] += g;
-                d_te[(TOKEN_LOCATION_ROW + loc) * TOKEN_DIM + d] += g;
                 d_te[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d] += g * (1.0 + sv);
                 d_te[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d] += g * (1.0 + rv);
-                if (enh > 0 && enh < 9) d_te[(TOKEN_ENH_ROW + enh) * TOKEN_DIM + d] += g;
-                if (ed > 0 && ed < 5) d_te[(TOKEN_ED_ROW + ed) * TOKEN_DIM + d] += g;
-                if (seal > 0 && seal < 5) d_te[(TOKEN_SEAL_ROW + seal) * TOKEN_DIM + d] += g;
-                for (int f = 0; f < CARD_FLAG_ROWS; ++f)
-                    if ((flags >> f) & 1) d_te[(TOKEN_FLAG_ROW + f) * TOKEN_DIM + d] += g;
+                emit_special_embed_terms(loc, enh, ed, seal, flags, BwdEmitF64{d_te, d, g});
                 d_tb[d] += g;
                 for (int k = 0; k < RAW_DIM; ++k) d_tw[d * RAW_DIM + k] += g * (double)raw[k];
             }
@@ -2433,6 +2179,60 @@ __device__ __forceinline__ float warp_max32(float x) {
 }
 
 // ------------------------------------------------------------------ decoder training GPU kernels
+struct ActionCtx {
+    int type, bank, choice, pzone, sel_count, hand_n, joker_n, hand_start;
+    bool has_primary, valid_choice, has_sel, valid_count;
+};
+
+__host__ __device__ __forceinline__ ActionCtx make_action_ctx(const int* ar, const int* cr,
+                                                              const unsigned char* mr) {
+    ActionCtx c = {};
+    c.type = ar[0];
+    c.bank = c.type == ACTION_PLAY_HAND ? 0 : c.type == ACTION_DISCARD ? 1 : 2;
+    c.has_primary = (c.type >= ACTION_BUY_CARD && c.type <= ACTION_SWAP_HAND_RIGHT) || c.type == ACTION_BUY_AND_USE;
+    c.choice = c.has_primary ? ar[1] : 0;
+    c.pzone = c.has_primary ? ba_primary_zone(c.type) : -1;
+    c.valid_choice = c.has_primary && c.pzone >= 0 && c.choice >= 0 && c.choice < cr[c.pzone];
+    int entry = policy_selection_entry(c.type, c.choice);
+    c.has_sel = entry >= 0 && mr[POLICY_SELECTION_OFFSET + entry * POLICY_SELECTION_BYTES + 1] != 0;
+    c.sel_count = c.has_sel ? ar[2] : 0;
+    c.valid_count = c.has_sel && c.sel_count >= 0 && c.sel_count <= 5;
+    bool ordering = mr[POLICY_ORDER_ENABLED_OFFSET] != 0;
+    c.hand_n = ordering ? mr[POLICY_ORDER_HAND_COUNT_OFFSET] : 0;
+    c.joker_n = ordering ? mr[POLICY_ORDER_JOKER_COUNT_OFFSET] : 0;
+    c.hand_start = token_start(cr, ZONE_HAND);
+    return c;
+}
+
+__host__ __device__ __forceinline__ int step_from_idx(int idx, const ActionCtx& c) {
+    return idx < BASE_ACTION_HEADS + c.hand_n ? idx : (ORDER_JOKER_OFFSET + idx - BASE_ACTION_HEADS - c.hand_n);
+}
+
+__host__ __device__ __forceinline__ bool skip_step(int step, const ActionCtx& c) {
+    return (step == 1 && !c.has_primary) || (step == 2 && !c.has_sel) ||
+           (step >= 3 && step < BASE_ACTION_HEADS && step - 3 >= c.sel_count);
+}
+
+__device__ __forceinline__ void bwd_action_cond(const float* cond, float* s_vec, float* s_du, float d_val,
+                                                float src_val, long* c_parts, float* d_dst, int dst_off, int lane) {
+    if (!ANY_32(d_val != 0.0f)) return;
+    s_vec[lane] = src_val;
+    s_du[lane] = d_val;
+    SYNC_WARP();
+    float dx = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 32; ++b) dx += cond[ACTION_OFFSET + lane * 32 + b] * s_du[b];
+    if (d_dst) d_dst[dst_off + lane] += dx;
+    else if (dx != 0.0f) ba_fxp_atomic_add(c_parts + dst_off + lane, dx);
+    if (d_val != 0.0f) {
+#pragma unroll
+        for (int a = 0; a < 32; ++a) {
+            float v = s_vec[a] * d_val;
+            if (v != 0.0f) ba_fxp_atomic_add(c_parts + ACTION_OFFSET + a * 32 + lane, v);
+        }
+    }
+}
+
 // Stage 1 Forward: pointer scalar scores per substep + per-substep loss weights (respecting expl cut).
 __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
     const float* __restrict__ state, const act_t* __restrict__ keys, const int* __restrict__ counts,
@@ -2460,23 +2260,11 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
     const unsigned char* mr = mask + (int64_t)row * POLICY_MASK_SIZE;
     int expl_step = (int)expl[row] - 1;
 
-    int type = ar[0];
-    int bank = type == ACTION_PLAY_HAND ? 0 : type == ACTION_DISCARD ? 1 : 2;
-    bool has_primary = (type >= ACTION_BUY_CARD && type <= ACTION_SWAP_HAND_RIGHT) || type == ACTION_BUY_AND_USE;
-    int choice = has_primary ? ar[1] : 0;
-    int pzone = has_primary ? ba_primary_zone(type) : -1;
-    bool valid_choice = has_primary && pzone >= 0 && choice >= 0 && choice < cr[pzone];
-    int entry = policy_selection_entry(type, choice);
-    bool has_sel = entry >= 0 && mr[POLICY_SELECTION_OFFSET + entry * POLICY_SELECTION_BYTES + 1] != 0;
-    int sel_count = has_sel ? ar[2] : 0;
-    bool valid_count = has_sel && sel_count >= 0 && sel_count <= 5;
-    bool ordering = mr[POLICY_ORDER_ENABLED_OFFSET] != 0;
-    int hand_n = ordering ? mr[POLICY_ORDER_HAND_COUNT_OFFSET] : 0;
-    int joker_n = ordering ? mr[POLICY_ORDER_JOKER_COUNT_OFFSET] : 0;
+    ActionCtx cx = make_action_ctx(ar, cr, mr);
 
-    s_vec[warp][0][lane] = cond[type * 32 + lane];
-    if (valid_choice) s_vec[warp][1][lane] = act2f(kr[(token_start(cr, pzone) + choice) * KEY_DIM + lane]);
-    if (valid_count) s_vec[warp][2][lane] = cond[(ACTION_TYPE_COUNT + sel_count) * 32 + lane];
+    s_vec[warp][0][lane] = cond[cx.type * 32 + lane];
+    if (cx.valid_choice) s_vec[warp][1][lane] = act2f(kr[(token_start(cr, cx.pzone) + cx.choice) * KEY_DIM + lane]);
+    if (cx.valid_count) s_vec[warp][2][lane] = cond[(ACTION_TYPE_COUNT + cx.sel_count) * 32 + lane];
     SYNC_WARP();
 
     float a_val = 0.0f, c_val = 0.0f, cnt_val = 0.0f;
@@ -2484,19 +2272,16 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
     for (int a = 0; a < 32; ++a) {
         float w = cond[ACTION_OFFSET + a * 32 + lane];
         a_val += w * s_vec[warp][0][a];
-        if (valid_choice) c_val += w * s_vec[warp][1][a];
-        if (valid_count) cnt_val += w * s_vec[warp][2][a];
+        if (cx.valid_choice) c_val += w * s_vec[warp][1][a];
+        if (cx.valid_count) cnt_val += w * s_vec[warp][2][a];
     }
 
     float card_sum = 0.0f, fact_sum = 0.0f;
     int n_game = 0, n_reo = 0;
-    int hand_start = token_start(cr, ZONE_HAND);
 
-    for (int idx = 0; idx < BASE_ACTION_HEADS + hand_n + joker_n; ++idx) {
-        int step = idx < BASE_ACTION_HEADS + hand_n ? idx : (ORDER_JOKER_OFFSET + idx - BASE_ACTION_HEADS - hand_n);
-        if ((step == 1 && !has_primary) || (step == 2 && !has_sel) ||
-            (step >= 3 && step < BASE_ACTION_HEADS && step - 3 >= sel_count))
-            continue;
+    for (int idx = 0; idx < BASE_ACTION_HEADS + cx.hand_n + cx.joker_n; ++idx) {
+        int step = step_from_idx(idx, cx);
+        if (skip_step(step, cx)) continue;
         SubstepInfo s = substep_info(mr, cr, ar, step);
         if (!s.active) continue;
         int n_leg = popcnt64(s.legal);
@@ -2506,7 +2291,7 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
             float act_val = step == 0 ? 0.0f : step == 1 ? a_val : step == 2 ? (a_val + c_val)
                             : step < BASE_ACTION_HEADS ? (a_val + c_val + cnt_val) : a_val;
             float acc_val = 0.0f;
-            bool is_card_acc = (step >= 4 && step < BASE_ACTION_HEADS && step - 3 < sel_count);
+            bool is_card_acc = (step >= 4 && step < BASE_ACTION_HEADS && step - 3 < cx.sel_count);
             bool is_reo_acc = (step > BASE_ACTION_HEADS && step < ORDER_JOKER_OFFSET) || (step > ORDER_JOKER_OFFSET);
             if (is_card_acc || is_reo_acc) {
                 s_vec[warp][0][lane] = is_card_acc ? (card_sum / (float)(step - 3))
@@ -2517,10 +2302,10 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
             }
             float u = role + act_val + acc_val;
             float gate = 4.0f / (1.0f + __expf(-u)) - 1.0f;
-            float q = st[command_head(step, type) * 32 + lane] * gate;
+            float q = st[command_head(step, cx.type) * 32 + lane] * gate;
             float fq = s.has_fact
-                           ? (st[COMMAND_CHANNELS + (bank * 5 + step - 3) * 32 + lane] * gate +
-                              st[FMOD_OFFSET + bank * 32 + lane] * fact_sum)
+                           ? (st[COMMAND_CHANNELS + (cx.bank * 5 + step - 3) * 32 + lane] * gate +
+                              st[FMOD_OFFSET + cx.bank * 32 + lane] * fact_sum)
                            : 0.0f;
 
             float k_bar = 0.0f, f_bar = 0.0f;
@@ -2547,9 +2332,9 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
                 }
             }
         }
-        if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < sel_count) {
-            card_sum += act2f(kr[(hand_start + ar[step]) * KEY_DIM + lane]);
-            fact_sum += act2f(kr[(hand_start + ar[step]) * KEY_DIM + 32 + lane]);
+        if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < cx.sel_count) {
+            card_sum += act2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + lane]);
+            fact_sum += act2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + 32 + lane]);
         }
     }
     n_game = SHFL_IDX(n_game, 0);
@@ -2597,31 +2382,19 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
             continue;
         }
 
-        int type = ar[0];
-        int bank = type == ACTION_PLAY_HAND ? 0 : type == ACTION_DISCARD ? 1 : 2;
-        bool has_primary = (type >= ACTION_BUY_CARD && type <= ACTION_SWAP_HAND_RIGHT) || type == ACTION_BUY_AND_USE;
-        int choice = has_primary ? ar[1] : 0;
-        int pzone = has_primary ? ba_primary_zone(type) : -1;
-        bool valid_choice = has_primary && pzone >= 0 && choice >= 0 && choice < cr[pzone];
-        int entry = policy_selection_entry(type, choice);
-        bool has_sel = entry >= 0 && mr[POLICY_SELECTION_OFFSET + entry * POLICY_SELECTION_BYTES + 1] != 0;
-        int sel_count = has_sel ? ar[2] : 0;
-        bool valid_count = has_sel && sel_count >= 0 && sel_count <= 5;
-        bool ordering = mr[POLICY_ORDER_ENABLED_OFFSET] != 0;
-        int hand_n = ordering ? mr[POLICY_ORDER_HAND_COUNT_OFFSET] : 0;
-        int joker_n = ordering ? mr[POLICY_ORDER_JOKER_COUNT_OFFSET] : 0;
+        ActionCtx cx = make_action_ctx(ar, cr, mr);
 
-        s_vec[0][lane] = cond[type * 32 + lane];
-        if (valid_choice) s_vec[1][lane] = act2f(kr[(token_start(cr, pzone) + choice) * KEY_DIM + lane]);
-        if (valid_count) s_vec[2][lane] = cond[(ACTION_TYPE_COUNT + sel_count) * 32 + lane];
+        s_vec[0][lane] = cond[cx.type * 32 + lane];
+        if (cx.valid_choice) s_vec[1][lane] = act2f(kr[(token_start(cr, cx.pzone) + cx.choice) * KEY_DIM + lane]);
+        if (cx.valid_count) s_vec[2][lane] = cond[(ACTION_TYPE_COUNT + cx.sel_count) * 32 + lane];
         SYNC_WARP();
         float a_val = 0.0f, c_val = 0.0f, cnt_val = 0.0f;
 #pragma unroll
         for (int a = 0; a < 32; ++a) {
             float w = cond[ACTION_OFFSET + a * 32 + lane];
             a_val += w * s_vec[0][a];
-            if (valid_choice) c_val += w * s_vec[1][a];
-            if (valid_count) cnt_val += w * s_vec[2][a];
+            if (cx.valid_choice) c_val += w * s_vec[1][a];
+            if (cx.valid_count) cnt_val += w * s_vec[2][a];
         }
 
         float d_state_global[DECODER_HEADS] = {};
@@ -2631,13 +2404,10 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
         float d_card[4] = {};
         float d_action_type = 0.0f, d_action_choice = 0.0f, d_action_count = 0.0f;
         float card_sum = 0.0f, fact_sum = 0.0f;
-        int hand_start = token_start(cr, ZONE_HAND);
 
-        for (int idx = 0; idx < BASE_ACTION_HEADS + hand_n + joker_n; ++idx) {
-            int step = idx < BASE_ACTION_HEADS + hand_n ? idx : (ORDER_JOKER_OFFSET + idx - BASE_ACTION_HEADS - hand_n);
-            if ((step == 1 && !has_primary) || (step == 2 && !has_sel) ||
-                (step >= 3 && step < BASE_ACTION_HEADS && step - 3 >= sel_count))
-                continue;
+        for (int idx = 0; idx < BASE_ACTION_HEADS + cx.hand_n + cx.joker_n; ++idx) {
+            int step = step_from_idx(idx, cx);
+            if (skip_step(step, cx)) continue;
             SubstepInfo s = substep_info(mr, cr, ar, step);
             if (!s.active) continue;
             int n_leg = popcnt64(s.legal);
@@ -2648,7 +2418,7 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
                 float act_val = step == 0 ? 0.0f : step == 1 ? a_val : step == 2 ? (a_val + c_val)
                                 : step < BASE_ACTION_HEADS ? (a_val + c_val + cnt_val) : a_val;
                 float acc_val = 0.0f;
-                bool is_card_acc = (step >= 4 && step < BASE_ACTION_HEADS && step - 3 < sel_count);
+                bool is_card_acc = (step >= 4 && step < BASE_ACTION_HEADS && step - 3 < cx.sel_count);
                 bool is_reo_acc = (step > BASE_ACTION_HEADS && step < ORDER_JOKER_OFFSET) || (step > ORDER_JOKER_OFFSET);
                 if (is_card_acc || is_reo_acc) {
                     s_vec[0][lane] = is_card_acc ? (card_sum / (float)(step - 3))
@@ -2659,9 +2429,9 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
                 }
                 float u = role + act_val + acc_val;
                 float gate = 4.0f / (1.0f + __expf(-u)) - 1.0f;
-                int head = command_head(step, type);
+                int head = command_head(step, cx.type);
                 float glb = st[head * 32 + lane];
-                float fglb = s.has_fact ? st[COMMAND_CHANNELS + (bank * 5 + step - 3) * 32 + lane] : 0.0f;
+                float fglb = s.has_fact ? st[COMMAND_CHANNELS + (cx.bank * 5 + step - 3) * 32 + lane] : 0.0f;
                 float q = glb * gate;
 
                 float k_bar = 0.0f, f_bar = 0.0f;
@@ -2709,11 +2479,11 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
                 if (step == 1) d_action_type += du;
                 else if (step == 2) {
                     d_action_type += du;
-                    if (valid_choice) d_action_choice += du;
+                    if (cx.valid_choice) d_action_choice += du;
                 } else if (step >= 3 && step < BASE_ACTION_HEADS) {
                     d_action_type += du;
-                    if (valid_choice) d_action_choice += du;
-                    if (valid_count) d_action_count += du;
+                    if (cx.valid_choice) d_action_choice += du;
+                    if (cx.valid_count) d_action_count += du;
                 } else if (step >= BASE_ACTION_HEADS) {
                     d_action_type += du;
                 }
@@ -2734,69 +2504,32 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
                     }
                 }
             }
-            if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < sel_count) {
-                card_sum += act2f(kr[(hand_start + ar[step]) * KEY_DIM + lane]);
-                fact_sum += act2f(kr[(hand_start + ar[step]) * KEY_DIM + 32 + lane]);
+            if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < cx.sel_count) {
+                card_sum += act2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + lane]);
+                fact_sum += act2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + 32 + lane]);
             }
         }
 
-        if (sel_count > 1) {
-            int n_cards = sel_count - 1 < 4 ? sel_count - 1 : 4;
-            for (int j = 0; j < n_cards; ++j) dk[(hand_start + ar[3 + j]) * KEY_DIM + lane] += d_card[j];
+        if (cx.sel_count > 1) {
+            int n_cards = cx.sel_count - 1 < 4 ? cx.sel_count - 1 : 4;
+            for (int j = 0; j < n_cards; ++j) dk[(cx.hand_start + ar[3 + j]) * KEY_DIM + lane] += d_card[j];
         }
         for (int h = 0; h < DECODER_HEADS; ++h) ds[h * 32 + lane] = d_state_global[h];
-        for (int h = 0; h < 15; ++h) ds[COMMAND_CHANNELS + h * 32 + lane] = (h / 5 == bank) ? d_facts[h % 5] : 0.0f;
-        for (int b_i = 0; b_i < 3; ++b_i) ds[FMOD_OFFSET + b_i * 32 + lane] = (b_i == bank) ? d_fmod : 0.0f;
+        for (int h = 0; h < 15; ++h)
+            ds[COMMAND_CHANNELS + h * 32 + lane] = (h / 5 == cx.bank) ? d_facts[h % 5] : 0.0f;
+        for (int b_i = 0; b_i < 3; ++b_i) ds[FMOD_OFFSET + b_i * 32 + lane] = (b_i == cx.bank) ? d_fmod : 0.0f;
 
-        if (ANY_32(d_action_type != 0.0f)) {
-            s_vec[0][lane] = cond[type * 32 + lane];
-            s_du[lane] = d_action_type;
-            SYNC_WARP();
-            float da = 0.0f;
-#pragma unroll
-            for (int b = 0; b < 32; ++b) da += cond[ACTION_OFFSET + lane * 32 + b] * s_du[b];
-            if (da != 0.0f) ba_fxp_atomic_add(c_parts + type * 32 + lane, da);
-            if (d_action_type != 0.0f) {
-#pragma unroll
-                for (int a = 0; a < 32; ++a) {
-                    float v = s_vec[0][a] * d_action_type;
-                    if (v != 0.0f) ba_fxp_atomic_add(c_parts + ACTION_OFFSET + a * 32 + lane, v);
-                }
-            }
+        bwd_action_cond(cond, s_vec[0], s_du, d_action_type, cond[cx.type * 32 + lane], c_parts, nullptr,
+                        cx.type * 32, lane);
+        if (cx.valid_choice) {
+            int ce = token_start(cr, cx.pzone) + cx.choice;
+            bwd_action_cond(cond, s_vec[0], s_du, d_action_choice, act2f(kr[ce * KEY_DIM + lane]), c_parts, dk,
+                            ce * KEY_DIM, lane);
         }
-        if (valid_choice && ANY_32(d_action_choice != 0.0f)) {
-            int ce = token_start(cr, pzone) + choice;
-            s_vec[0][lane] = act2f(kr[ce * KEY_DIM + lane]);
-            s_du[lane] = d_action_choice;
-            SYNC_WARP();
-            float dc = 0.0f;
-#pragma unroll
-            for (int b = 0; b < 32; ++b) dc += cond[ACTION_OFFSET + lane * 32 + b] * s_du[b];
-            dk[ce * KEY_DIM + lane] += dc;
-            if (d_action_choice != 0.0f) {
-#pragma unroll
-                for (int a = 0; a < 32; ++a) {
-                    float v = s_vec[0][a] * d_action_choice;
-                    if (v != 0.0f) ba_fxp_atomic_add(c_parts + ACTION_OFFSET + a * 32 + lane, v);
-                }
-            }
-        }
-        if (valid_count && ANY_32(d_action_count != 0.0f)) {
-            int cnt_off = (ACTION_TYPE_COUNT + sel_count) * 32;
-            s_vec[0][lane] = cond[cnt_off + lane];
-            s_du[lane] = d_action_count;
-            SYNC_WARP();
-            float dc = 0.0f;
-#pragma unroll
-            for (int b = 0; b < 32; ++b) dc += cond[ACTION_OFFSET + lane * 32 + b] * s_du[b];
-            if (dc != 0.0f) ba_fxp_atomic_add(c_parts + cnt_off + lane, dc);
-            if (d_action_count != 0.0f) {
-#pragma unroll
-                for (int a = 0; a < 32; ++a) {
-                    float v = s_vec[0][a] * d_action_count;
-                    if (v != 0.0f) ba_fxp_atomic_add(c_parts + ACTION_OFFSET + a * 32 + lane, v);
-                }
-            }
+        if (cx.valid_count) {
+            int cnt_off = (ACTION_TYPE_COUNT + cx.sel_count) * 32;
+            bwd_action_cond(cond, s_vec[0], s_du, d_action_count, cond[cnt_off + lane], c_parts, nullptr,
+                            cnt_off, lane);
         }
 #pragma unroll
         for (int a = 0; a < 32; ++a)
@@ -3281,43 +3014,29 @@ static void balatro_dec_scores_host_fwd(const std::vector<const double*>& in, co
         for (int i = 0; i < POLICY_MASK_SIZE; ++i) mr[i] = (unsigned char)lrint(mask_d[row * POLICY_MASK_SIZE + i]);
         int expl_step = (int)lrint(expl_d[row]) - 1;
 
-        int type = ar[0];
-        int bank = type == ACTION_PLAY_HAND ? 0 : type == ACTION_DISCARD ? 1 : 2;
-        bool has_primary = (type >= ACTION_BUY_CARD && type <= ACTION_SWAP_HAND_RIGHT) || type == ACTION_BUY_AND_USE;
-        int choice = has_primary ? ar[1] : 0;
-        int pzone = has_primary ? ba_primary_zone(type) : -1;
-        bool valid_choice = has_primary && pzone >= 0 && choice >= 0 && choice < cr[pzone];
-        int entry = policy_selection_entry(type, choice);
-        bool has_sel = entry >= 0 && mr[POLICY_SELECTION_OFFSET + entry * POLICY_SELECTION_BYTES + 1] != 0;
-        int sel_count = has_sel ? ar[2] : 0;
-        bool valid_count = has_sel && sel_count >= 0 && sel_count <= 5;
-        bool ordering = mr[POLICY_ORDER_ENABLED_OFFSET] != 0;
-        int hand_n = ordering ? mr[POLICY_ORDER_HAND_COUNT_OFFSET] : 0;
-        int joker_n = ordering ? mr[POLICY_ORDER_JOKER_COUNT_OFFSET] : 0;
+        ActionCtx cx = make_action_ctx(ar, cr, mr);
 
         double a_val[32] = {}, c_val[32] = {}, cnt_val[32] = {};
         for (int d = 0; d < 32; ++d) {
             for (int a = 0; a < 32; ++a) {
                 double w = cond[ACTION_OFFSET + a * 32 + d];
-                a_val[d] += w * cond[type * 32 + a];
-                if (valid_choice) c_val[d] += w * kr[(token_start(cr, pzone) + choice) * KEY_DIM + a];
-                if (valid_count) cnt_val[d] += w * cond[(ACTION_TYPE_COUNT + sel_count) * 32 + a];
+                a_val[d] += w * cond[cx.type * 32 + a];
+                if (cx.valid_choice) c_val[d] += w * kr[(token_start(cr, cx.pzone) + cx.choice) * KEY_DIM + a];
+                if (cx.valid_count) cnt_val[d] += w * cond[(ACTION_TYPE_COUNT + cx.sel_count) * 32 + a];
             }
         }
 
         double card_sum[32] = {}, fact_sum[32] = {};
-        int n_game = 0, n_reo = 0, hand_start = token_start(cr, ZONE_HAND);
-        for (int idx = 0; idx < BASE_ACTION_HEADS + hand_n + joker_n; ++idx) {
-            int step = idx < BASE_ACTION_HEADS + hand_n ? idx : (ORDER_JOKER_OFFSET + idx - BASE_ACTION_HEADS - hand_n);
-            if ((step == 1 && !has_primary) || (step == 2 && !has_sel) ||
-                (step >= 3 && step < BASE_ACTION_HEADS && step - 3 >= sel_count))
-                continue;
+        int n_game = 0, n_reo = 0;
+        for (int idx = 0; idx < BASE_ACTION_HEADS + cx.hand_n + cx.joker_n; ++idx) {
+            int step = step_from_idx(idx, cx);
+            if (skip_step(step, cx)) continue;
             SubstepInfo s = substep_info(mr, cr, ar, step);
             if (!s.active) continue;
             int n_leg = popcnt64(s.legal);
             if (step == 0 || n_leg > 1) {
                 double acc_val[32] = {};
-                bool is_card_acc = (step >= 4 && step < BASE_ACTION_HEADS && step - 3 < sel_count);
+                bool is_card_acc = (step >= 4 && step < BASE_ACTION_HEADS && step - 3 < cx.sel_count);
                 bool is_reo_acc = (step > BASE_ACTION_HEADS && step < ORDER_JOKER_OFFSET) || (step > ORDER_JOKER_OFFSET);
                 if (is_card_acc || is_reo_acc) {
                     for (int d = 0; d < 32; ++d)
@@ -3327,7 +3046,7 @@ static void balatro_dec_scores_host_fwd(const std::vector<const double*>& in, co
                             acc_val[d] += cond[ACC_OFFSET + a * 32 + d] * src_a;
                         }
                 }
-                int head = command_head(step, type), chosen = ar[step];
+                int head = command_head(step, cx.type), chosen = ar[step];
                 double s_sum = 0.0;
                 for (int d = 0; d < 32; ++d) {
                     double role = cond[ROLE_OFFSET + step * 32 + d];
@@ -3336,8 +3055,8 @@ static void balatro_dec_scores_host_fwd(const std::vector<const double*>& in, co
                     double gate = 4.0 / (1.0 + exp(-(role + av + acc_val[d]))) - 1.0;
                     double q = st[head * 32 + d] * gate;
                     double fq = s.has_fact
-                                    ? (st[COMMAND_CHANNELS + (bank * 5 + step - 3) * 32 + d] * gate +
-                                       st[FMOD_OFFSET + bank * 32 + d] * fact_sum[d])
+                                    ? (st[COMMAND_CHANNELS + (cx.bank * 5 + step - 3) * 32 + d] * gate +
+                                       st[FMOD_OFFSET + cx.bank * 32 + d] * fact_sum[d])
                                     : 0.0;
                     double kb = 0.0, fb = 0.0;
                     for (uint64_t m = s.legal; m; m &= m - 1) {
@@ -3358,10 +3077,10 @@ static void balatro_dec_scores_host_fwd(const std::vector<const double*>& in, co
                     else n_reo++;
                 }
             }
-            if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < sel_count)
+            if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < cx.sel_count)
                 for (int d = 0; d < 32; ++d) {
-                    card_sum[d] += kr[(hand_start + ar[step]) * KEY_DIM + d];
-                    fact_sum[d] += kr[(hand_start + ar[step]) * KEY_DIM + 32 + d];
+                    card_sum[d] += kr[(cx.hand_start + ar[step]) * KEY_DIM + d];
+                    fact_sum[d] += kr[(cx.hand_start + ar[step]) * KEY_DIM + 32 + d];
                 }
         }
         assert(n_game > 0 || n_reo > 0);
@@ -3406,40 +3125,25 @@ static void balatro_dec_scores_host_bwd(const std::vector<const double*>& in, co
         unsigned char mr[POLICY_MASK_SIZE];
         for (int i = 0; i < POLICY_MASK_SIZE; ++i) mr[i] = (unsigned char)lrint(mask_d[row * POLICY_MASK_SIZE + i]);
 
-        int type = ar[0];
-        int bank = type == ACTION_PLAY_HAND ? 0 : type == ACTION_DISCARD ? 1 : 2;
-        bool has_primary = (type >= ACTION_BUY_CARD && type <= ACTION_SWAP_HAND_RIGHT) || type == ACTION_BUY_AND_USE;
-        int choice = has_primary ? ar[1] : 0;
-        int pzone = has_primary ? ba_primary_zone(type) : -1;
-        bool valid_choice = has_primary && pzone >= 0 && choice >= 0 && choice < cr[pzone];
-        int entry = policy_selection_entry(type, choice);
-        bool has_sel = entry >= 0 && mr[POLICY_SELECTION_OFFSET + entry * POLICY_SELECTION_BYTES + 1] != 0;
-        int sel_count = has_sel ? ar[2] : 0;
-        bool valid_count = has_sel && sel_count >= 0 && sel_count <= 5;
-        bool ordering = mr[POLICY_ORDER_ENABLED_OFFSET] != 0;
-        int hand_n = ordering ? mr[POLICY_ORDER_HAND_COUNT_OFFSET] : 0;
-        int joker_n = ordering ? mr[POLICY_ORDER_JOKER_COUNT_OFFSET] : 0;
+        ActionCtx cx = make_action_ctx(ar, cr, mr);
 
         double a_val[32] = {}, c_val[32] = {}, cnt_val[32] = {};
         for (int d = 0; d < 32; ++d) {
             for (int a = 0; a < 32; ++a) {
                 double w = cond[ACTION_OFFSET + a * 32 + d];
-                a_val[d] += w * cond[type * 32 + a];
-                if (valid_choice) c_val[d] += w * kr[(token_start(cr, pzone) + choice) * KEY_DIM + a];
-                if (valid_count) cnt_val[d] += w * cond[(ACTION_TYPE_COUNT + sel_count) * 32 + a];
+                a_val[d] += w * cond[cx.type * 32 + a];
+                if (cx.valid_choice) c_val[d] += w * kr[(token_start(cr, cx.pzone) + cx.choice) * KEY_DIM + a];
+                if (cx.valid_count) cnt_val[d] += w * cond[(ACTION_TYPE_COUNT + cx.sel_count) * 32 + a];
             }
         }
 
         double d_action_type[32] = {}, d_action_choice[32] = {}, d_action_count[32] = {};
         double d_card[4][32] = {};
         double card_sum[32] = {}, fact_sum[32] = {};
-        int hand_start = token_start(cr, ZONE_HAND);
 
-        for (int idx = 0; idx < BASE_ACTION_HEADS + hand_n + joker_n; ++idx) {
-            int step = idx < BASE_ACTION_HEADS + hand_n ? idx : (ORDER_JOKER_OFFSET + idx - BASE_ACTION_HEADS - hand_n);
-            if ((step == 1 && !has_primary) || (step == 2 && !has_sel) ||
-                (step >= 3 && step < BASE_ACTION_HEADS && step - 3 >= sel_count))
-                continue;
+        for (int idx = 0; idx < BASE_ACTION_HEADS + cx.hand_n + cx.joker_n; ++idx) {
+            int step = step_from_idx(idx, cx);
+            if (skip_step(step, cx)) continue;
             SubstepInfo s = substep_info(mr, cr, ar, step);
             if (!s.active) continue;
             int n_leg = popcnt64(s.legal);
@@ -3447,7 +3151,7 @@ static void balatro_dec_scores_host_bwd(const std::vector<const double*>& in, co
             if ((step == 0 || n_leg > 1) && g_s != 0.0) {
                 double gh = g_s * INV_SQRT32_D;
                 double acc_val[32] = {}, acc_src[32] = {};
-                bool is_card_acc = (step >= 4 && step < BASE_ACTION_HEADS && step - 3 < sel_count);
+                bool is_card_acc = (step >= 4 && step < BASE_ACTION_HEADS && step - 3 < cx.sel_count);
                 bool is_reo_acc = (step > BASE_ACTION_HEADS && step < ORDER_JOKER_OFFSET) || (step > ORDER_JOKER_OFFSET);
                 if (is_card_acc || is_reo_acc) {
                     for (int a = 0; a < 32; ++a)
@@ -3456,7 +3160,7 @@ static void balatro_dec_scores_host_bwd(const std::vector<const double*>& in, co
                     for (int d = 0; d < 32; ++d)
                         for (int a = 0; a < 32; ++a) acc_val[d] += cond[ACC_OFFSET + a * 32 + d] * acc_src[a];
                 }
-                int head = command_head(step, type), chosen = ar[step];
+                int head = command_head(step, cx.type), chosen = ar[step];
                 double du[32];
                 for (int d = 0; d < 32; ++d) {
                     double role = cond[ROLE_OFFSET + step * 32 + d];
@@ -3464,7 +3168,7 @@ static void balatro_dec_scores_host_bwd(const std::vector<const double*>& in, co
                                 : step < BASE_ACTION_HEADS ? (a_val[d] + c_val[d] + cnt_val[d]) : a_val[d];
                     double gate = 4.0 / (1.0 + exp(-(role + av + acc_val[d]))) - 1.0;
                     double glb = st[head * 32 + d];
-                    double fglb = s.has_fact ? st[COMMAND_CHANNELS + (bank * 5 + step - 3) * 32 + d] : 0.0;
+                    double fglb = s.has_fact ? st[COMMAND_CHANNELS + (cx.bank * 5 + step - 3) * 32 + d] : 0.0;
                     double q = glb * gate;
                     double kb = 0.0, fb = 0.0;
                     for (uint64_t m = s.legal; m; m &= m - 1) {
@@ -3485,8 +3189,8 @@ static void balatro_dec_scores_host_bwd(const std::vector<const double*>& in, co
                     if (step >= 1) d_base_w[step * 32 + d] += gh * gate;
                     ds[head * 32 + d] += dq * gate;
                     if (s.has_fact) {
-                        ds[COMMAND_CHANNELS + (bank * 5 + step - 3) * 32 + d] += dfq * gate;
-                        ds[FMOD_OFFSET + bank * 32 + d] += dfq * fact_sum[d];
+                        ds[COMMAND_CHANNELS + (cx.bank * 5 + step - 3) * 32 + d] += dfq * gate;
+                        ds[FMOD_OFFSET + cx.bank * 32 + d] += dfq * fact_sum[d];
                     }
                     d_cond[ROLE_OFFSET + step * 32 + d] += du[d];
                     if (n_leg > 1) {
@@ -3501,11 +3205,11 @@ static void balatro_dec_scores_host_bwd(const std::vector<const double*>& in, co
                     if (step == 1) d_action_type[d] += du[d];
                     else if (step == 2) {
                         d_action_type[d] += du[d];
-                        if (valid_choice) d_action_choice[d] += du[d];
+                        if (cx.valid_choice) d_action_choice[d] += du[d];
                     } else if (step >= 3 && step < BASE_ACTION_HEADS) {
                         d_action_type[d] += du[d];
-                        if (valid_choice) d_action_choice[d] += du[d];
-                        if (valid_count) d_action_count[d] += du[d];
+                        if (cx.valid_choice) d_action_choice[d] += du[d];
+                        if (cx.valid_count) d_action_count[d] += du[d];
                     } else if (step >= BASE_ACTION_HEADS) {
                         d_action_type[d] += du[d];
                     }
@@ -3526,38 +3230,38 @@ static void balatro_dec_scores_host_bwd(const std::vector<const double*>& in, co
                     }
                 }
             }
-            if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < sel_count)
+            if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < cx.sel_count)
                 for (int d = 0; d < 32; ++d) {
-                    card_sum[d] += kr[(hand_start + ar[step]) * KEY_DIM + d];
-                    fact_sum[d] += kr[(hand_start + ar[step]) * KEY_DIM + 32 + d];
+                    card_sum[d] += kr[(cx.hand_start + ar[step]) * KEY_DIM + d];
+                    fact_sum[d] += kr[(cx.hand_start + ar[step]) * KEY_DIM + 32 + d];
                 }
         }
 
-        if (sel_count > 1) {
-            int nc = sel_count - 1 < 4 ? sel_count - 1 : 4;
+        if (cx.sel_count > 1) {
+            int nc = cx.sel_count - 1 < 4 ? cx.sel_count - 1 : 4;
             for (int j = 0; j < nc; ++j)
-                for (int d = 0; d < 32; ++d) dk[(hand_start + ar[3 + j]) * KEY_DIM + d] += d_card[j][d];
+                for (int d = 0; d < 32; ++d) dk[(cx.hand_start + ar[3 + j]) * KEY_DIM + d] += d_card[j][d];
         }
         for (int a = 0; a < 32; ++a) {
             double dat = 0.0, dac = 0.0, dcnt = 0.0;
             for (int d = 0; d < 32; ++d) {
                 double w = cond[ACTION_OFFSET + a * 32 + d];
                 dat += w * d_action_type[d];
-                d_cond[ACTION_OFFSET + a * 32 + d] += cond[type * 32 + a] * d_action_type[d];
-                if (valid_choice) {
+                d_cond[ACTION_OFFSET + a * 32 + d] += cond[cx.type * 32 + a] * d_action_type[d];
+                if (cx.valid_choice) {
                     dac += w * d_action_choice[d];
                     d_cond[ACTION_OFFSET + a * 32 + d] +=
-                        kr[(token_start(cr, pzone) + choice) * KEY_DIM + a] * d_action_choice[d];
+                        kr[(token_start(cr, cx.pzone) + cx.choice) * KEY_DIM + a] * d_action_choice[d];
                 }
-                if (valid_count) {
+                if (cx.valid_count) {
                     dcnt += w * d_action_count[d];
                     d_cond[ACTION_OFFSET + a * 32 + d] +=
-                        cond[(ACTION_TYPE_COUNT + sel_count) * 32 + a] * d_action_count[d];
+                        cond[(ACTION_TYPE_COUNT + cx.sel_count) * 32 + a] * d_action_count[d];
                 }
             }
-            d_cond[type * 32 + a] += dat;
-            if (valid_choice) dk[(token_start(cr, pzone) + choice) * KEY_DIM + a] += dac;
-            if (valid_count) d_cond[(ACTION_TYPE_COUNT + sel_count) * 32 + a] += dcnt;
+            d_cond[cx.type * 32 + a] += dat;
+            if (cx.valid_choice) dk[(token_start(cr, cx.pzone) + cx.choice) * KEY_DIM + a] += dac;
+            if (cx.valid_count) d_cond[(ACTION_TYPE_COUNT + cx.sel_count) * 32 + a] += dcnt;
         }
     }
 }
@@ -3851,3 +3555,5 @@ std::unique_ptr<Encoder> make_balatro_encoder(ad::Module* parent, const PqnDims&
 std::unique_ptr<Decoder> make_balatro_decoder(ad::Module* parent, const PqnDims& m) {
     return std::make_unique<BalatroDecoder>(parent, m);
 }
+
+static CodecRegistrar g_balatro_codec("balatro", make_balatro_encoder, make_balatro_decoder);

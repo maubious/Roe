@@ -60,6 +60,7 @@ struct Split {
             if (k < axis) outer *= s.d[k];
             else if (k > axis) inner *= s.d[k];
     }
+    long idx(long a, long j, long i) const { return (a * n + j) * inner + i; }
 };
 
 inline double elementwise(const Node& n, double a, double b, double c) {
@@ -108,6 +109,13 @@ struct HostEval {
     HostEval(const GraphImpl& g, Casts c) : gi(g), casts(c), val(g.nodes.size()), ext(g.externs.size()) {}
 
     double rd(double v) const { return casts == Casts::Mirror ? bf16_round(v) : v; }
+
+    const std::vector<double>& round_if(const std::vector<double>& v, std::vector<double>& tmp) const {
+        if (casts != Casts::Mirror) return v;
+        tmp = v;
+        for (double& x : tmp) x = bf16_round(x);
+        return tmp;
+    }
 
     void load(const HostFeed& feed) {
         for (size_t k = 0; k < gi.nodes.size(); k++) {
@@ -212,14 +220,12 @@ struct HostEval {
         case Op::Slice:
         case Op::Pad: {
             int axis = (int)n.i[0];
-            long lo = n.i[1];
+            long lo = n.i[1], src_off = n.op == Op::Slice ? lo : 0, dst_off = n.op == Op::Pad ? lo : 0;
             Split xs(ins(0), axis), os(o, axis);
             for (long a = 0; a < xs.outer; a++)
                 for (long j = 0; j < std::min(xs.n, os.n); j++)
-                    for (long i = 0; i < xs.inner; i++) {
-                        if (n.op == Op::Slice) out[(a * os.n + j) * os.inner + i] = in(0)[(a * xs.n + lo + j) * xs.inner + i];
-                        else out[(a * os.n + lo + j) * os.inner + i] = in(0)[(a * xs.n + j) * xs.inner + i];
-                    }
+                    for (long i = 0; i < xs.inner; i++)
+                        out[os.idx(a, dst_off + j, i)] = in(0)[xs.idx(a, src_off + j, i)];
             break;
         }
         case Op::Concat: {
@@ -227,9 +233,8 @@ struct HostEval {
             Split as(ins(0), axis), bs(ins(1), axis), os(o, axis);
             for (long a = 0; a < os.outer; a++)
                 for (long i = 0; i < os.inner; i++) {
-                    for (long j = 0; j < as.n; j++) out[(a * os.n + j) * os.inner + i] = in(0)[(a * as.n + j) * as.inner + i];
-                    for (long j = 0; j < bs.n; j++)
-                        out[(a * os.n + as.n + j) * os.inner + i] = in(1)[(a * bs.n + j) * bs.inner + i];
+                    for (long j = 0; j < as.n; j++) out[os.idx(a, j, i)] = in(0)[as.idx(a, j, i)];
+                    for (long j = 0; j < bs.n; j++) out[os.idx(a, as.n + j, i)] = in(1)[bs.idx(a, j, i)];
                 }
             break;
         }
@@ -240,8 +245,7 @@ struct HostEval {
             for (long e = 0; e < o.numel(); e++) {
                 long ix = (long)in(1)[bi.at(e)];
                 if (ix < 0 || ix >= xs.n) fail(n.site, "gather: index %ld outside [0, %ld)", ix, xs.n);
-                long a = e / xs.inner, i = e % xs.inner;
-                out[e] = in(0)[(a * xs.n + ix) * xs.inner + i];
+                out[e] = in(0)[xs.idx(e / xs.inner, ix, e % xs.inner)];
             }
             break;
         }
@@ -256,7 +260,7 @@ struct HostEval {
             Split xs(ins(0), (int)n.i[0]);
             for (long a = 0; a < xs.outer; a++)
                 for (long j = 0; j < xs.n; j++)
-                    for (long i = 0; i < xs.inner; i++) out[a * xs.inner + i] += in(0)[(a * xs.n + j) * xs.inner + i];
+                    for (long i = 0; i < xs.inner; i++) out[a * xs.inner + i] += in(0)[xs.idx(a, j, i)];
             break;
         }
         case Op::ReduceMax:
@@ -269,11 +273,11 @@ struct HostEval {
                 for (long i = 0; i < xs.inner; i++) {
                     long best = -1;
                     for (long j = 0; j < xs.n; j++) {
-                        long e = (a * xs.n + j) * xs.inner + i;
+                        long e = xs.idx(a, j, i);
                         if (masked && in(1)[bm.at(e)] == 0) continue;
-                        if (best < 0 || in(0)[e] > in(0)[(a * xs.n + best) * xs.inner + i]) best = j;
+                        if (best < 0 || in(0)[e] > in(0)[xs.idx(a, best, i)]) best = j;
                     }
-                    double m = best < 0 ? 0.0 : in(0)[(a * xs.n + best) * xs.inner + i];
+                    double m = best < 0 ? 0.0 : in(0)[xs.idx(a, best, i)];
                     out[a * xs.inner + i] = n.op == Op::ReduceMax ? m : (double)best;
                 }
             break;
@@ -333,12 +337,6 @@ struct HostEval {
             break;
         }
         case Op::Linear: {
-            auto round_if = [&](const std::vector<double>& v, std::vector<double>& tmp) -> const std::vector<double>& {
-                if (casts != Casts::Mirror) return v;
-                tmp = v;
-                for (double& x : tmp) x = bf16_round(x);
-                return tmp;
-            };
             std::vector<double> xr, Wr;
             const std::vector<double>& x = round_if(in(0), xr);
             const std::vector<double>& W = round_if(in(1), Wr);
@@ -353,12 +351,6 @@ struct HostEval {
             break;
         }
         case Op::GemmDx: {
-            auto round_if = [&](const std::vector<double>& v, std::vector<double>& tmp) -> const std::vector<double>& {
-                if (casts != Casts::Mirror) return v;
-                tmp = v;
-                for (double& x : tmp) x = bf16_round(x);
-                return tmp;
-            };
             std::vector<double> dyr, Wr;
             const std::vector<double>& dy = round_if(in(0), dyr);
             const std::vector<double>& W = round_if(in(1), Wr);
@@ -372,12 +364,6 @@ struct HostEval {
             break;
         }
         case Op::GemmDw: {
-            auto round_if = [&](const std::vector<double>& v, std::vector<double>& tmp) -> const std::vector<double>& {
-                if (casts != Casts::Mirror) return v;
-                tmp = v;
-                for (double& x : tmp) x = bf16_round(x);
-                return tmp;
-            };
             std::vector<double> dyr, xr;
             const std::vector<double>& dy = round_if(in(0), dyr);
             const std::vector<double>& x = round_if(in(1), xr);
@@ -395,12 +381,6 @@ struct HostEval {
             int ad[kMaxRank], bd[kMaxRank], od[kMaxRank];
             pad4(ins(0), ad), pad4(ins(1), bd), pad4(o, od);
             long M = od[2], N = od[3], K = ta ? ad[2] : ad[3];
-            auto round_if = [&](const std::vector<double>& v, std::vector<double>& tmp) -> const std::vector<double>& {
-                if (casts != Casts::Mirror) return v;
-                tmp = v;
-                for (double& x : tmp) x = bf16_round(x);
-                return tmp;
-            };
             std::vector<double> ar, br;
             const std::vector<double>& a0 = round_if(in(0), ar);
             const std::vector<double>& b0v = round_if(in(1), br);

@@ -33,24 +33,24 @@ std::vector<LaunchProfile> Program::profile(gpuStream_t st, const Feed& feed, bo
 }
 
 float* Program::grad(Tensor input) const {
-    for (const auto& g : impl_->input_grads)
-        if (g.first == input.id_) return (float*)(impl_->arena + impl_->bufs[g.second].offset);
+    for (const auto& g : impl_->cp.input_grads)
+        if (g.first == input.id_) return (float*)(impl_->arena + impl_->cp.bufs[g.second].offset);
     detail::fail(AD_SITE, "no gradient of input %u was compiled", input.id_);
 }
 
 void* Program::output(const char* name) const {
-    for (const auto& o : impl_->outputs)
-        if (o.first == name) return impl_->arena + impl_->bufs[o.second].offset;
+    for (const auto& o : impl_->cp.outputs)
+        if (o.first == name) return impl_->arena + impl_->cp.bufs[o.second].offset;
     detail::fail(AD_SITE, "no output %s", name);
 }
 
 const float* Program::logs() const {
-    return impl_->log_bufs.empty() ? nullptr : (const float*)(impl_->arena + impl_->bufs[impl_->log_bufs[0]].offset);
+    return impl_->cp.log_bufs.empty() ? nullptr : (const float*)(impl_->arena + impl_->cp.bufs[impl_->cp.log_bufs[0]].offset);
 }
 
-std::vector<std::string> Program::log_names() const { return impl_->log_names; }
-long Program::arena_bytes() const { return impl_->arena_bytes; }
-size_t Program::num_launches() const { return impl_->ks.size(); }
-std::string Program::dump() const { return impl_->plan + "\n" + impl_->source; }
+std::vector<std::string> Program::log_names() const { return impl_->cp.log_names; }
+long Program::arena_bytes() const { return impl_->cp.arena_bytes; }
+size_t Program::num_launches() const { return impl_->cp.ks.size(); }
+std::string Program::dump() const { return impl_->cp.plan + "\n" + impl_->cp.source; }
 
 }  // namespace ad

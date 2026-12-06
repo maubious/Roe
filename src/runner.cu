@@ -1,6 +1,7 @@
 // runner.cu — Model, QProgram, PinnedVec, and PolicyRunner implementations.
 #include <assert.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,155 +15,78 @@
 #include "codecs/registry.h"
 #include "runner.h"
 
-void model_create(Model* m, const EnvPlugin* ep, const Config* c, uint64_t seed, GemmLane* learn_lane) {
-    memset(m, 0, sizeof(*m));
-    m->D = ep->obs_size;
-    m->A = ep->num_actions;
-    m->obs_raw = ep->obs_raw;
+static void require_cfg(bool cond, const char* fmt, ...) {
+    if (cond) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    exit(1);
+}
+
+static void gpu_alloc_h2d(void** dst, const void* src, size_t bytes) {
+    GPU_CHECK(gpuMalloc(dst, bytes));
+    GPU_CHECK(gpuMemcpy(*dst, src, bytes, gpuMemcpyHostToDevice));
+}
+
+static void gpu_alloc_zero(void** dst, size_t bytes) {
+    GPU_CHECK(gpuMalloc(dst, bytes));
+    GPU_CHECK(gpuMemset(*dst, 0, bytes));
+}
+
+static void model_validate_config(Model* m, const EnvPlugin* ep, const Config* c, PqnDims* d,
+                                  const char** encoder_out, const char** decoder_out) {
+    m->D = ep->obs_size, m->A = ep->num_actions, m->obs_raw = ep->obs_raw;
     m->obs_row_bytes = ep->obs_raw ? ep->obs_size : (int)(sizeof(act_t) * ep->obs_size);
-    m->action_dim = ep->action_dim;
-    m->mask_bytes = ep->mask_bytes;
-    m->bins.K = cfg_int(c, "model.num_bins");
-    m->bins.R = cfg_float(c, "model.symlog_range");
+    m->action_dim = ep->action_dim, m->mask_bytes = ep->mask_bytes;
+    m->bins = {cfg_int(c, "model.num_bins"), cfg_float(c, "model.symlog_range")};
     m->sigma_ratio = cfg_float(c, "model.hl_sigma_ratio");
-    if (m->bins.K < 2 || !(m->bins.R > 0.0f) || !(m->sigma_ratio > 0.0f)) {
-        fprintf(stderr, "model.num_bins >= 2, model.symlog_range > 0 and model.hl_sigma_ratio > 0 required\n");
-        exit(1);
-    }
-    int H = m->hidden = cfg_int(c, "model.hidden_size"), A = m->A, K = m->bins.K;
+    require_cfg(m->bins.K >= 2 && m->bins.R > 0.0f && m->sigma_ratio > 0.0f,
+                "model.num_bins >= 2, model.symlog_range > 0 and model.hl_sigma_ratio > 0 required");
+
+    int H = m->hidden = cfg_int(c, "model.hidden_size");
     const char* trunk = cfg_str(c, "model.trunk");
     int nl = cfg_int(c, "model.num_layers");
-    int mingru = strcmp(trunk, "mingru") == 0, tglu = strcmp(trunk, "tglu") == 0;
-    if (!mingru && !tglu && strcmp(trunk, "mlp") != 0) {
-        fprintf(stderr, "model.trunk must be mlp, tglu or mingru (got %s)\n", trunk);
-        exit(1);
-    }
+    bool mingru = strcmp(trunk, "mingru") == 0, tglu = strcmp(trunk, "tglu") == 0;
+    require_cfg(mingru || tglu || strcmp(trunk, "mlp") == 0, "model.trunk must be mlp, tglu or mingru (got %s)", trunk);
     int knots = tglu ? cfg_int(c, "model.gate_knots") : 0;
-    if (tglu && knots < 2) {
-        fprintf(stderr, "model.gate_knots must be >= 2 (got %d)\n", knots);
-        exit(1);
-    }
-    if (nl < 1) {
-        fprintf(stderr, "model.num_layers must be >= 1\n");
-        exit(1);
-    }
-    m->gru = mingru ? nl : 0;
-    m->res = mingru ? 0 : nl;
+    require_cfg(!tglu || knots >= 2, "model.gate_knots must be >= 2 (got %d)", knots);
+    require_cfg(nl >= 1, "model.num_layers must be >= 1");
+    m->gru = mingru ? nl : 0, m->res = mingru ? 0 : nl;
+
     int bn = cfg_int(c, "model.input_batchnorm");
     m->bn_mom = cfg_float(c, "model.batchnorm_momentum");
-    if (bn && !(m->bn_mom >= 0.0f && m->bn_mom < 1.0f)) {
-        fprintf(stderr, "model.batchnorm_momentum must be in [0, 1)\n");
-        exit(1);
-    }
-    if (m->obs_raw && bn) {
-        fprintf(stderr, "model.input_batchnorm requires float observations (obs_raw = 0)\n");
-        exit(1);
-    }
-    if (m->obs_raw && cfg_int(c, "train.normalize_obs")) {
-        fprintf(stderr, "train.normalize_obs requires float observations (obs_raw = 0)\n");
-        exit(1);
-    }
-    m->dueling = cfg_int(c, "model.dueling") != 0;
-    m->term = cfg_int(c, "model.term_head") != 0;
-    int S = 0;
-    if (m->dueling && (S = cfg_int(c, "model.dueling_width")) < 1) {
-        fprintf(stderr, "model.dueling_width must be >= 1\n");
-        exit(1);
-    }
+    require_cfg(!bn || (m->bn_mom >= 0.0f && m->bn_mom < 1.0f), "model.batchnorm_momentum must be in [0, 1)");
+    require_cfg(!(m->obs_raw && bn), "model.input_batchnorm requires float observations (obs_raw = 0)");
+    require_cfg(!(m->obs_raw && cfg_int(c, "train.normalize_obs")),
+                "train.normalize_obs requires float observations (obs_raw = 0)");
 
-    const char* decoder = cfg_str(c, "model.decoder");
-    if (strcmp(decoder, "flat") == 0) {
-        if (!ep->action_sizes) {
-            fprintf(stderr, "model.decoder = flat requires an env with flat/multi-discrete action_sizes\n");
-            exit(1);
-        }
-        m->heads = action_heads_from(ep->action_sizes, ep->action_dim);
-        assert(m->heads.total == m->A);
-        if (m->mask_bytes != 0 && m->mask_bytes != m->A) {
-            fprintf(stderr, "model.decoder = flat requires mask_bytes == 0 or num_actions (got %d vs %d)\n",
-                    m->mask_bytes, m->A);
-            exit(1);
-        }
-        if (m->term && m->heads.n > 1) {
-            fprintf(stderr, "model.term_head requires a single discrete action head\n");
-            exit(1);
-        }
-    } else if (strcmp(decoder, "balatro") != 0) {
-        fprintf(stderr, "model.decoder must be flat or balatro (got %s)\n", decoder);
-        exit(1);
-    }
-
-    PqnDims d{};
-    d.D = m->D;
-    d.H = H;
-    d.L = nl;
-    d.A = A;
-    d.gru = mingru != 0;
-    d.K = K;
-    d.R = m->bins.R;
-    d.sigma_ratio = m->sigma_ratio;
-    d.S = S;
-    d.term = m->term;
-    d.bn = bn;
-    d.knots = knots;
-    d.cross = tglu && cfg_int(c, "model.cross_up");
-    d.obs_raw = m->obs_raw;
-    d.action_dim = m->action_dim;
-    d.mask_bytes = m->mask_bytes;
-    d.heads = m->heads;
-
-    const char* encoder = cfg_str(c, "model.encoder");
-    const bool patch = strcmp(encoder, "patch") == 0;
-    if (patch || strcmp(encoder, "conv") == 0) {
-        if (m->obs_raw || ep->grid_planes <= 0 || ep->grid_size <= 0) {
-            fprintf(stderr, "model.encoder = %s: env %s defines no float grid (ENV_GRID_PLANES, ENV_GRID_SIZE)\n",
-                    encoder, ep->name);
-            exit(1);
-        }
-        d.conv_planes = ep->grid_planes;
-        d.conv_grid = ep->grid_size;
-        d.conv_patch = patch;
-        d.conv_channels = cfg_int(c, patch ? "model.patch_channels" : "model.conv_channels");
-        d.conv_layers = patch ? 1 : cfg_int(c, "model.conv_layers");
-        d.patch_kernel = cfg_int(c, "model.patch_kernel");
-        if (d.conv_channels < 1 || d.conv_layers < 1) {
-            fprintf(stderr, "model.conv_channels, model.patch_channels and model.conv_layers must be >= 1\n");
-            exit(1);
-        }
-        if (patch && ep->grid_size % 3) {
-            fprintf(stderr, "model.encoder = patch: the grid size must be a multiple of 3 (got %d)\n", ep->grid_size);
-            exit(1);
-        }
-    } else if (strcmp(encoder, "linear") == 0) {
-        if (m->obs_raw) {
-            fprintf(stderr, "model.encoder = linear requires float observations (obs_raw = 0)\n");
-            exit(1);
-        }
-    } else if (strcmp(encoder, "balatro") == 0) {
-        if (!m->obs_raw) {
-            fprintf(stderr, "model.encoder = balatro requires raw byte observations (obs_raw = 1)\n");
-            exit(1);
-        }
-    } else {
-        fprintf(stderr, "model.encoder must be linear, conv, patch or balatro (got %s)\n", encoder);
-        exit(1);
-    }
-
+    m->dueling = cfg_int(c, "model.dueling") != 0, m->term = cfg_int(c, "model.term_head") != 0;
+    int S = m->dueling ? cfg_int(c, "model.dueling_width") : 0;
+    require_cfg(!m->dueling || S >= 1, "model.dueling_width must be >= 1");
     float sp_beta = cfg_float(c, "train.shrink_perturb");
-    if (!(sp_beta >= 0.0f && sp_beta <= 1.0f)) {
-        fprintf(stderr, "train.shrink_perturb must be in [0, 1]\n");
-        exit(1);
-    }
+    require_cfg(sp_beta >= 0.0f && sp_beta <= 1.0f, "train.shrink_perturb must be in [0, 1]");
 
+    const char *decoder = cfg_str(c, "model.decoder"), *encoder = cfg_str(c, "model.encoder");
+    codec_prepare_decoder(decoder, ep, m->term != 0, &m->heads);
+
+    *d = {m->D, H, nl, m->A, mingru, m->bins.K, m->bins.R, m->sigma_ratio, S, m->term, bn, knots,
+          tglu && cfg_int(c, "model.cross_up"), 0, 0, 0, 0, 0, 3, m->obs_raw, m->action_dim, m->mask_bytes, m->heads};
+    codec_prepare_encoder(encoder, ep, c, d);
+    *encoder_out = encoder, *decoder_out = decoder;
+}
+
+static void model_setup_weights(Model* m, const PqnDims& d, const char* encoder, const char* decoder, uint64_t seed,
+                                float sp_beta) {
     auto enc_fn = [&](ad::Module* p) { return make_encoder(p, encoder, d); };
     auto dec_fn = [&](ad::Module* p) { return make_decoder(p, decoder, d); };
     m->reg = new ad::Registry;
     m->pm = new PqnModel(*m->reg, d, enc_fn, dec_fn);
-    {
-        auto sts = m->pm->trunk->states();
-        m->gru_width = sts.empty() ? 0 : sts[0]->width;
-    }
+    auto sts = m->pm->trunk->states();
+    m->gru_width = sts.empty() ? 0 : sts[0]->width;
     m->reg->finalize(seed);
+
     ad::Group& g = m->reg->group("net");
     const std::vector<float>& hw = m->reg->host_weights(g);
     const std::vector<ad::ParamSpec>& specs = m->reg->specs(g);
@@ -190,41 +114,39 @@ void model_create(Model* m, const EnvPlugin* ep, const Config* c, uint64_t seed,
         }
     }
     net_shrink_perturb_init(&m->net, hw.data(), &dc, sp_beta, pcg_hash_host((uint32_t)seed ^ 0x5A5A5A5Au));
-    free(dc.u), free(dc.s);
+    free(dc.u);
+    free(dc.s);
 
-    if (bn) {
+    if (d.bn) {
         std::vector<float> init(2 * m->D, 0.0f);
         for (int i = 0; i < m->D; i++) init[m->D + i] = 1.0f;
-        for (float** p : {&m->bn_run, &m->snap_bn_run}) {
-            GPU_CHECK(gpuMalloc(p, sizeof(float) * 2 * m->D));
-            GPU_CHECK(gpuMemcpy(*p, init.data(), sizeof(float) * 2 * m->D, gpuMemcpyHostToDevice));
-        }
+        for (float** p : {&m->bn_run, &m->snap_bn_run}) gpu_alloc_h2d((void**)p, init.data(), sizeof(float) * 2 * m->D);
     }
-    {
-        float* tab = (float*)malloc(sizeof(float) * ENC_N);
-        enc_table_host(m->bins, m->sigma_ratio, tab);
-        GPU_CHECK(gpuMalloc(&m->enc_tab, sizeof(float) * ENC_N));
-        GPU_CHECK(gpuMemcpy(m->enc_tab, tab, sizeof(float) * ENC_N, gpuMemcpyHostToDevice));
-        free(tab);
-    }
+    std::vector<float> tab(ENC_N);
+    enc_table_host(m->bins, m->sigma_ratio, tab.data());
+    gpu_alloc_h2d((void**)&m->enc_tab, tab.data(), sizeof(float) * ENC_N);
+}
 
+static void model_setup_optim(Model* m, const Config* c, GemmLane* learn_lane) {
     NorMuon* nm = &m->nm;
     memset(nm, 0, sizeof(*nm));
     nm->mu = cfg_float(c, "train.muon_momentum");
     nm->beta2 = cfg_float(c, "train.muon_beta2");
     nm->eps = 1e-8f;
     nm->wd = cfg_float(c, "train.weight_decay");
+
+    const std::vector<ad::ParamSpec>& specs = m->reg->specs(m->reg->group("net"));
     struct MatSlice {
         long offset;
         int rows, cols;
     };
     std::vector<MatSlice> mats;
-    for (const ad::ParamSpec& s : specs)
-        if (s.role == ad::Role::Matrix) {
-            assert(s.rows % s.splits == 0);
-            int r = s.rows / s.splits;
-            for (int k = 0; k < s.splits; k++) mats.push_back({s.offset + (long)k * r * s.cols, r, s.cols});
-        }
+    for (const ad::ParamSpec& s : specs) {
+        if (s.role != ad::Role::Matrix) continue;
+        assert(s.rows % s.splits == 0);
+        int r = s.rows / s.splits;
+        for (int k = 0; k < s.splits; k++) mats.push_back({s.offset + (long)k * r * s.cols, r, s.cols});
+    }
     std::stable_sort(mats.begin(), mats.end(), [](const MatSlice& a, const MatSlice& b) {
         return std::make_tuple(std::min(a.rows, a.cols), std::max(a.rows, a.cols)) <
                std::make_tuple(std::min(b.rows, b.cols), std::max(b.rows, b.cols));
@@ -237,9 +159,18 @@ void model_create(Model* m, const EnvPlugin* ep, const Config* c, uint64_t seed,
             if (s.lr == ad::LrMult::Output) net_lr_mult(&m->net, s.offset, (long)s.rows * s.cols);
     net_nm_mask_upload(&m->net);
     nm_finalize(nm, learn_lane);
-    m->net.wd = cfg_float(c, "train.weight_decay");
+    m->net.wd = nm->wd;
     float lr = cfg_float(c, "train.learning_rate");
     GPU_CHECK(gpuMemcpy(m->net.lr, &lr, sizeof(float), gpuMemcpyHostToDevice));
+}
+
+void model_create(Model* m, const EnvPlugin* ep, const Config* c, uint64_t seed, GemmLane* learn_lane) {
+    *m = Model{};
+    PqnDims d{};
+    const char *encoder = NULL, *decoder = NULL;
+    model_validate_config(m, ep, c, &d, &encoder, &decoder);
+    model_setup_weights(m, d, encoder, decoder, seed, cfg_float(c, "train.shrink_perturb"));
+    model_setup_optim(m, c, learn_lane);
 }
 
 void model_destroy(Model* m) {
@@ -253,7 +184,7 @@ void model_destroy(Model* m) {
     delete m->snap_pm;
     delete m->reg;
     delete m->snap_reg;
-    memset(m, 0, sizeof(*m));
+    *m = Model{};
 }
 
 void model_snapshot(Model* m, gpuStream_t st) {
@@ -273,8 +204,7 @@ QProgram* qprog_create(const Model* m, const PqnModel& pm, const float* bn, int 
     if (!sts.empty()) {
         std::vector<int> ident(N);
         for (int i = 0; i < N; i++) ident[i] = i;
-        GPU_CHECK(gpuMalloc(&qp->env, sizeof(int) * N));
-        GPU_CHECK(gpuMemcpy(qp->env, ident.data(), sizeof(int) * N, gpuMemcpyHostToDevice));
+        gpu_alloc_h2d((void**)&qp->env, ident.data(), sizeof(int) * N);
         qp->done = g.input("done", {B, 1}, ad::DType::F32);
         qp->trunc = g.input("trunc", {B, 1}, ad::DType::F32);
         g.set_seq({seq, B / N, N, N, g.input("env", {N}, ad::DType::I32, qp->env), qp->done, qp->trunc});
@@ -347,25 +277,17 @@ void pinned_vec_create(PinnedVec* pv, const EnvPlugin* ep, const Config* cfg, in
 void pinned_vec_destroy(PinnedVec* pv) {
     vec_shutdown(&pv->vec);
     if (pv->obs) free(pv->obs);
-    gpuFreeHost(pv->obs_act);
-    gpuFreeHost(pv->actions);
-    if (pv->mask) gpuFreeHost(pv->mask);
-    gpuFreeHost(pv->rewards);
-    gpuFreeHost(pv->dones);
-    gpuFreeHost(pv->truncs);
+    for (void* p : {(void*)pv->obs_act, (void*)pv->actions, (void*)pv->mask, (void*)pv->rewards,
+                    (void*)pv->dones, (void*)pv->truncs})
+        if (p) GPU_CHECK(gpuFreeHost(p));
     memset(pv, 0, sizeof(*pv));
 }
 
 void policy_runner_create(PolicyRunner* r, const Model* m, const PqnModel& pm, const float* bn, ObsNorm* norm,
                           int normalize_obs, float obs_clip, int B, GemmLane* lane, gpuStream_t st, bool diag) {
     memset(r, 0, sizeof(*r));
-    r->model = m;
-    r->pm = &pm;
-    r->norm = norm;
-    r->normalize_obs = normalize_obs;
-    r->obs_clip = obs_clip;
-    r->B = B;
-    r->st = st;
+    r->model = m, r->pm = &pm, r->norm = norm, r->normalize_obs = normalize_obs;
+    r->obs_clip = obs_clip, r->B = B, r->st = st;
     r->qp = qprog_create(m, pm, bn, B, B, lane, st, ad::Graph::SeqLayout::Step, diag);
     if (!m->obs_raw) {
         GPU_CHECK(gpuMalloc(&r->raw_act, sizeof(act_t) * (long)B * m->D));
@@ -376,11 +298,9 @@ void policy_runner_create(PolicyRunner* r, const Model* m, const PqnModel& pm, c
     GPU_CHECK(gpuMalloc(&r->act_dev, sizeof(int) * (long)B * m->action_dim));
     if (m->gru) {
         long hs = (long)m->gru * B * m->gru_width;
-        GPU_CHECK(gpuMalloc(&r->h, sizeof(float) * hs));
+        gpu_alloc_zero((void**)&r->h, sizeof(float) * hs);
         GPU_CHECK(gpuMalloc(&r->hn, sizeof(float) * hs));
-        GPU_CHECK(gpuMemset(r->h, 0, sizeof(float) * hs));
-        GPU_CHECK(gpuMalloc(&r->zero, sizeof(float) * B));
-        GPU_CHECK(gpuMemset(r->zero, 0, sizeof(float) * B));
+        gpu_alloc_zero((void**)&r->zero, sizeof(float) * B);
     }
 }
 
@@ -394,33 +314,30 @@ void policy_runner_destroy(PolicyRunner* r) {
     memset(r, 0, sizeof(*r));
 }
 
+static void stage_pad_h2d(void* dst, const void* src, size_t row_bytes, int rows, int B, gpuStream_t st) {
+    GPU_CHECK(gpuMemcpyAsync(dst, src, (size_t)rows * row_bytes, gpuMemcpyHostToDevice, st));
+    if (rows < B)
+        GPU_CHECK(gpuMemsetAsync((char*)dst + (size_t)rows * row_bytes, 0, (size_t)(B - rows) * row_bytes, st));
+}
+
 const float* policy_runner_q(PolicyRunner* r, const void* host_obs, int rows, bool from_f32,
                              const unsigned char* host_mask) {
     int D = r->model->D;
     if (r->model->obs_raw) {
         assert(!from_f32 && !r->normalize_obs);
-        size_t rb = (size_t)r->model->obs_row_bytes;
-        GPU_CHECK(gpuMemcpyAsync(r->obs, host_obs, (size_t)rows * rb, gpuMemcpyHostToDevice, r->st));
-        if (rows < r->B) GPU_CHECK(gpuMemsetAsync(r->obs + (size_t)rows * rb, 0, (size_t)(r->B - rows) * rb, r->st));
+        stage_pad_h2d(r->obs, host_obs, (size_t)r->model->obs_row_bytes, rows, r->B, r->st);
     } else if (from_f32) {
-        GPU_CHECK(gpuMemcpyAsync(r->raw_f32, host_obs, sizeof(float) * (long)rows * D, gpuMemcpyHostToDevice, r->st));
-        if (rows < r->B)
-            GPU_CHECK(gpuMemsetAsync(r->raw_f32 + (long)rows * D, 0, sizeof(float) * (long)(r->B - rows) * D, r->st));
+        stage_pad_h2d(r->raw_f32, host_obs, sizeof(float) * (size_t)D, rows, r->B, r->st);
         obsnorm_apply(r->norm, r->normalize_obs, r->obs_clip, r->raw_f32, (act_t*)r->obs, r->B, 0, r->st);
     } else if (r->normalize_obs) {
-        GPU_CHECK(gpuMemcpyAsync(r->raw_act, host_obs, sizeof(act_t) * (long)rows * D, gpuMemcpyHostToDevice, r->st));
-        if (rows < r->B)
-            GPU_CHECK(gpuMemsetAsync(r->raw_act + (long)rows * D, 0, sizeof(act_t) * (long)(r->B - rows) * D, r->st));
+        stage_pad_h2d(r->raw_act, host_obs, sizeof(act_t) * (size_t)D, rows, r->B, r->st);
         obsnorm_apply(r->norm, 1, r->obs_clip, r->raw_act, (act_t*)r->obs, r->B, 0, r->st);
     } else {
         GPU_CHECK(gpuMemcpyAsync(r->obs, host_obs, sizeof(act_t) * (long)rows * D, gpuMemcpyHostToDevice, r->st));
     }
     if (r->mask_dev) {
         assert(host_mask != NULL);
-        size_t mb = (size_t)r->model->mask_bytes;
-        GPU_CHECK(gpuMemcpyAsync(r->mask_dev, host_mask, (size_t)rows * mb, gpuMemcpyHostToDevice, r->st));
-        if (rows < r->B)
-            GPU_CHECK(gpuMemsetAsync(r->mask_dev + (size_t)rows * mb, 0, (size_t)(r->B - rows) * mb, r->st));
+        stage_pad_h2d(r->mask_dev, host_mask, (size_t)r->model->mask_bytes, rows, r->B, r->st);
     }
     return qprog_run(r->qp, r->obs, r->st, r->zero, r->zero, r->h, r->hn, r->mask_dev);
 }

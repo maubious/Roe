@@ -33,6 +33,15 @@ struct ObsNorm {
 #define NORM_ROWS 64
 static inline int obs_norm_blocks(int rows) { return (rows + NORM_ROWS - 1) / NORM_ROWS; }
 
+__device__ __forceinline__ void obs_lane_sum(float sh_s[NORM_LANES][128], float sh_ss[NORM_LANES][128],
+                                            float& s, float& ss, int tx, int ty, bool active) {
+    sh_s[ty][tx] = s, sh_ss[ty][tx] = ss;
+    __syncthreads();
+    if (ty == 0 && active) {
+        for (int l = 1; l < NORM_LANES; l++) s += sh_s[l][tx], ss += sh_ss[l][tx];
+    }
+}
+
 template <typename Raw>
 __global__ void k_obs_normalize(const Raw* raw, act_t* out, const float* shift, const float* scale, float clip,
                                 int rows, int D, float* bsum, float* bsumsq, float* bcount, float* part,
@@ -56,11 +65,9 @@ __global__ void k_obs_normalize(const Raw* raw, act_t* out, const float* shift, 
         out[(long)r * D + d] = f2act(fminf(fmaxf(y, -clip), clip));
     }
     if (!bsum) return;
-    sh_s[ty][tx] = s, sh_ss[ty][tx] = ss;
-    __syncthreads();
     long nb = gridDim.x;
+    obs_lane_sum(sh_s, sh_ss, s, ss, tx, ty, d < D);
     if (ty == 0 && d < D) {
-        for (int l = 1; l < NORM_LANES; l++) s += sh_s[l][tx], ss += sh_ss[l][tx];
         part[blockIdx.x * (long)D + d] = s;
         part[(nb + blockIdx.x) * (long)D + d] = ss;
     }
@@ -76,10 +83,8 @@ __global__ void k_obs_normalize(const Raw* raw, act_t* out, const float* shift, 
             ts += ((volatile float*)part)[b * D + d];
             tss += ((volatile float*)part)[(nb + b) * D + d];
         }
-    sh_s[ty][tx] = ts, sh_ss[ty][tx] = tss;
-    __syncthreads();
+    obs_lane_sum(sh_s, sh_ss, ts, tss, tx, ty, d < D);
     if (ty == 0 && d < D) {
-        for (int l = 1; l < NORM_LANES; l++) ts += sh_s[l][tx], tss += sh_ss[l][tx];
         bsum[d] += ts;
         bsumsq[d] += tss;
         if (d == 0) *bcount += (float)rows;

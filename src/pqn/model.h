@@ -122,6 +122,10 @@ struct ConvEncoder : Encoder {
 };
 
 // ------------------------------------------------------------------ trunks
+inline ad::Tensor affine_ln(ad::Graph& g, ad::Tensor x, const ad::Param& gain, const ad::Param& shift) {
+    return layernorm(x) * use(g, gain) + use(g, shift);
+}
+
 struct Trunk : ad::Module {
     using ad::Module::Module;
     virtual ad::Tensor operator()(ad::Tensor obs) const = 0;
@@ -152,7 +156,7 @@ struct ResMlpTrunk : Trunk {
         x = rmsnorm(x);
         for (size_t l = 0; l < in.size(); l++) {
             ad::Tensor gu = (*in[l])(x);
-            ad::Tensor ng = layernorm(slice(gu, -1, 0, F)) * use(g, gain[l]) + use(g, shift[l]);
+            ad::Tensor ng = affine_ln(g, slice(gu, -1, 0, F), gain[l], shift[l]);
             ad::Tensor y = rmsnorm((*out[l])(silu(ng) * slice(gu, -1, F, 2 * F)));
             x = rmsnorm(x + use(g, mix[l]) * y);
         }
@@ -192,7 +196,7 @@ struct TiledGluTrunk : Trunk {
         for (size_t l = 0; l < in.size(); l++) {
             ad::Tensor gu = (*in[l])(rmsnorm(x));
             ad::Tensor gate = cross ? gu : slice(gu, -1, 0, F), u = cross ? (*up[l])(x0n) : slice(gu, -1, F, 2 * F);
-            ad::Tensor n = layernorm(gate) * use(g, gain[l]) + use(g, shift[l]);
+            ad::Tensor n = affine_ln(g, gate, gain[l], shift[l]);
             ad::Tensor d = abs(clamp(n, -kGateRange, kGateRange).reshape({rows, F, 1}) - c);
             ad::Tensor h = max(1.0 - d * ((knots - 1) / (2.0 * kGateRange)), 0.0);
             x = x + (*out[l])((h * u.reshape({rows, F, 1})).reshape({rows, F * knots}));
@@ -243,7 +247,7 @@ struct MinGruTrunk : Trunk {
         x = rmsnorm(x);
         for (size_t l = 0; l < in.size(); l++) {
             ad::Tensor gco = (*in[l])(x, ad::DType::F32);
-            ad::Tensor gl = layernorm(slice(gco, -1, 0, Ds)) * use(g, gain[l]) + use(g, shift[l]);
+            ad::Tensor gl = affine_ln(g, slice(gco, -1, 0, Ds), gain[l], shift[l]);
             ad::Tensor a = sigmoid(-gl), gate = sigmoid(gl);
             ad::Tensor b = sqrt(gate * (2.0 - gate) + 1e-8) * silu(slice(gco, -1, Ds, 2 * Ds));
             ad::Tensor hs = scan(a, b, *h[l]);
@@ -341,14 +345,14 @@ inline ad::Tensor pqn_term_loss(ad::Graph& g, ad::Tensor xt, ad::Tensor eta, ad:
     return c.loss + mean_rows(live * bce) + mean_rows(live * d * sq(T - b.ret));
 }
 
+inline ad::Tensor dueling_mean(ad::Tensor adv, ad::Tensor mask = {}) {
+    if (!mask.g_) return mean(adv, 1);
+    ad::Tensor m = (mask != 0.0).reshape({adv.shape()[0], adv.shape()[1], 1});
+    return masked_sum(adv, m, 1) / sum(m, 1);
+}
+
 inline ad::Tensor pqn_dueling_taken(ad::Tensor v, ad::Tensor adv, ad::Tensor act, ad::Tensor mask = {}) {
-    int M = v.shape()[0], A = adv.shape()[1], K = adv.shape()[2];
-    if (mask.g_) {
-        ad::Tensor m = (mask != 0.0).reshape({M, A, 1});
-        ad::Tensor mu = (masked_sum(adv, m, 1) / sum(m, 1)).reshape({M, K});
-        return v + at_index(adv, act) - mu;
-    }
-    return v + at_index(adv, act) - mean(adv, 1).reshape({M, K});
+    return v + at_index(adv, act) - dueling_mean(adv, mask).reshape({v.shape()[0], adv.shape()[2]});
 }
 
 inline QLoss pqn_q_loss(ad::Graph& g, ad::Tensor ql, const Batch& b, const ad::Bins& bins, float sigma_ratio) {
@@ -389,12 +393,8 @@ inline QValues pqn_decode(const ad::Bins& bins, int A, bool term, ad::Tensor out
             int off = heads->offs[h], sz = heads->sizes[h];
             ad::Tensor qlh = slice(ql, 1, off, off + sz);
             if (v.g_) {
-                if (mask.g_) {
-                    ad::Tensor mh = (slice(mask, 1, off, off + sz) != 0.0).reshape({B, sz, 1});
-                    qlh = v.reshape({B, 1, K}) + qlh - masked_sum(qlh, mh, 1) / sum(mh, 1);
-                } else {
-                    qlh = v.reshape({B, 1, K}) + qlh - mean(qlh, 1);
-                }
+                ad::Tensor mh = mask.g_ ? slice(mask, 1, off, off + sz) : ad::Tensor();
+                qlh = v.reshape({B, 1, K}) + qlh - dueling_mean(qlh, mh);
             }
             ad::Tensor qh = decode_bins(bins, qlh).reshape({B, sz});
             q_all = h == 0 ? qh : concat(q_all, qh, 1);
@@ -466,8 +466,8 @@ struct FlatQDecoder : Decoder {
         ad::Graph& g = z.graph();
         ad::Tensor s = (*h)(z);
         ad::Tensor sq = slice(s, -1, 0, dm.S), sv = slice(s, -1, dm.S, 2 * dm.S);
-        ad::Tensor hq = silu(layernorm(sq) * use(g, q_gain) + use(g, q_shift));
-        ad::Tensor hv = silu(layernorm(sv) * use(g, v_gain) + use(g, v_shift));
+        ad::Tensor hq = silu(affine_ln(g, sq, q_gain, q_shift));
+        ad::Tensor hv = silu(affine_ln(g, sv, v_gain, v_shift));
         return {(*q)(hq), (*v)(hv)};
     }
     bool needs_mask_in_infer() const override { return v && dm.mask_bytes > 0; }

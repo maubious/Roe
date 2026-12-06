@@ -10,6 +10,45 @@
 #include "ad/api.h"
 
 namespace ad {
+namespace detail {
+
+template <class Fn>
+inline void for_im2col(long M, long D, long No, long P, long K, long N, long stride, long origin, long pad, Fn&& fn) {
+    const long Nc = No * No, KK = K * K;
+    for (long r = 0; r < M; r++)
+        for (long oi = 0; oi < No; oi++)
+            for (long oj = 0; oj < No; oj++)
+                for (long p = 0; p < P; p++)
+                    for (long di = 0; di < K; di++) {
+                        long ii = oi * stride + origin + di - pad;
+                        if (ii < 0 || ii >= N) continue;
+                        for (long dj = 0; dj < K; dj++) {
+                            long jj = oj * stride + origin + dj - pad;
+                            if (jj < 0 || jj >= N) continue;
+                            fn(r * D + (p * N + ii) * N + jj, ((r * Nc + oi * No + oj) * P + p) * KK + di * K + dj);
+                        }
+                    }
+}
+
+template <class Fn>
+inline void for_dwconv(long M, long G, long No, long K, long N, long stride, long pad, Fn&& fn) {
+    const long In = N * N, Nc = No * No;
+    for (long g = 0; g < G; g++)
+        for (long r = g; r < M; r += G)
+            for (long oi = 0; oi < No; oi++)
+                for (long oj = 0; oj < No; oj++)
+                    for (long di = 0; di < K; di++) {
+                        long ii = oi * stride + di - pad;
+                        if (ii < 0 || ii >= N) continue;
+                        for (long dj = 0; dj < K; dj++) {
+                            long jj = oj * stride + dj - pad;
+                            if (jj < 0 || jj >= N) continue;
+                            fn(g, r * In + ii * N + jj, r * Nc + oi * No + oj, di * K + dj);
+                        }
+                    }
+}
+
+}  // namespace detail
 
 inline constexpr const char* kConvIx =
     "template <bool B> struct IxT { typedef long T; };\n"
@@ -80,20 +119,8 @@ y[idx] = ((unsigned)ii < (unsigned)N && (unsigned)jj < (unsigned)N) ? x[r * (Ix)
                 [=](const HT& in, HT& out) {
                     const auto& dy = in[0].v;
                     auto& dxv = out[0].v;
-                    for (long r = 0; r < M; r++)
-                        for (long oi = 0; oi < No; oi++)
-                            for (long oj = 0; oj < No; oj++)
-                                for (long p = 0; p < P; p++)
-                                    for (long di = 0; di < K; di++) {
-                                        long ii = oi * stride + origin + di - pad;
-                                        if (ii < 0 || ii >= N) continue;
-                                        for (long dj = 0; dj < K; dj++) {
-                                            long jj = oj * stride + origin + dj - pad;
-                                            if (jj < 0 || jj >= N) continue;
-                                            dxv[r * D + (p * N + ii) * N + jj] +=
-                                                dy[((r * Nc + oi * No + oj) * P + p) * KK + di * K + dj];
-                                        }
-                                    }
+                    detail::for_im2col(M, D, No, P, K, N, stride, origin, pad,
+                                       [&](long x_idx, long y_idx) { dxv[x_idx] += dy[y_idx]; });
                 },
                 std::string(kConvIx) + R"(__device__ inline void col2im_grid(const float* dy, float* dx) {
 const Ix idx = (Ix)blockIdx.x * 256 + threadIdx.x;
@@ -127,20 +154,8 @@ dx[idx] = acc;
                  [=](const HT& in, HT& out) {
                      const auto& xv = in[0].v;
                      auto& yv = out[0].v;
-                     for (long r = 0; r < M; r++)
-                         for (long oi = 0; oi < No; oi++)
-                             for (long oj = 0; oj < No; oj++)
-                                 for (long p = 0; p < P; p++)
-                                     for (long di = 0; di < K; di++) {
-                                         long ii = oi * stride + origin + di - pad;
-                                         if (ii < 0 || ii >= N) continue;
-                                         for (long dj = 0; dj < K; dj++) {
-                                             long jj = oj * stride + origin + dj - pad;
-                                             if (jj < 0 || jj >= N) continue;
-                                             yv[((r * Nc + oi * No + oj) * P + p) * KK + di * K + dj] =
-                                                 xv[r * D + (p * N + ii) * N + jj];
-                                         }
-                                     }
+                     detail::for_im2col(M, D, No, P, K, N, stride, origin, pad,
+                                        [&](long x_idx, long y_idx) { yv[y_idx] = xv[x_idx]; });
                  },
                  fwd_dev,
                  use_lds ? (int)M : 0,
@@ -241,22 +256,10 @@ if (nCT_DX == 1) dx[dxb + t] = acc; else dx[dxb + pos * C + lc] = acc;
                 [=](const HT& in, HT& out) {
                     const auto &dy = in[0].v, &xv = in[1].v;
                     auto& pv = out[0].v;
-                    for (long g = 0; g < G; g++)
-                        for (long r = g; r < M; r += G)
-                            for (long oi = 0; oi < No; oi++)
-                                for (long oj = 0; oj < No; oj++)
-                                    for (long di = 0; di < K; di++) {
-                                        long ii = oi * stride + di - pad;
-                                        if (ii < 0 || ii >= N) continue;
-                                        for (long dj = 0; dj < K; dj++) {
-                                            long jj = oj * stride + dj - pad;
-                                            if (jj < 0 || jj >= N) continue;
-                                            long k = di * K + dj;
-                                            for (long c = 0; c < C; c++)
-                                                pv[(g * KK + k) * C + c] +=
-                                                    dy[(r * Nc + oi * No + oj) * C + c] * xv[(r * In + ii * N + jj) * C + c];
-                                        }
-                                    }
+                    detail::for_dwconv(M, G, No, K, N, stride, pad, [&](long g, long x_pos, long y_pos, long k) {
+                        for (long c = 0; c < C; c++)
+                            pv[(g * KK + k) * C + c] += dy[y_pos * C + c] * xv[x_pos * C + c];
+                    });
                 },
                 std::string(kConvIx) + R"(__device__ inline void dwconv_dw(const act_t* dy, const act_t* x, float* part) {
 __shared__ act_t sx[In * CT_DW], sdy[Nc * CT_DW];
@@ -323,21 +326,10 @@ if (idx < nkc) part[(g * KK + u_k[u]) * C + c0 + u_lc[u]] = acc[u];
                  [=](const HT& in, HT& out) {
                      const auto &xv = in[0].v, &wv = in[1].v;
                      auto& yv = out[0].v;
-                     for (long r = 0; r < M; r++)
-                         for (long oi = 0; oi < No; oi++)
-                             for (long oj = 0; oj < No; oj++)
-                                 for (long di = 0; di < K; di++) {
-                                     long ii = oi * stride + di - pad;
-                                     if (ii < 0 || ii >= N) continue;
-                                     for (long dj = 0; dj < K; dj++) {
-                                         long jj = oj * stride + dj - pad;
-                                         if (jj < 0 || jj >= N) continue;
-                                         long k = di * K + dj;
-                                         for (long c = 0; c < C; c++)
-                                             yv[(r * Nc + oi * No + oj) * C + c] +=
-                                                 wv[k * C + c] * xv[(r * In + ii * N + jj) * C + c];
-                                     }
-                                 }
+                     detail::for_dwconv(M, 1, No, K, N, stride, pad, [&](long, long x_pos, long y_pos, long k) {
+                         for (long c = 0; c < C; c++)
+                             yv[y_pos * C + c] += wv[k * C + c] * xv[x_pos * C + c];
+                     });
                  },
                  std::string(kConvIx) + R"(__device__ inline void dwconv_fwd(const act_t* x, const act_t* w, float* y) {
 __shared__ act_t sx[In * CT_F], sw[KK * CT_F];

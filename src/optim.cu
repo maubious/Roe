@@ -10,6 +10,34 @@
 #include "cache.h"
 #include "nn.cuh"
 
+__device__ __forceinline__ float block_sum(float v) {
+    __shared__ float sh[NN_BLOCK / WARP_SIZE];
+    v = warp_sum(v);
+    int w = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    float t = 0.0f;
+    if (threadIdx.x == 0) {
+        int nw = blockDim.x / WARP_SIZE;
+        for (int i = 0; i < nw; i++) t += sh[i];
+    }
+    return t;
+}
+
+__device__ __forceinline__ float warp0_sum_array(const float* p, int n, int stride = 1) {
+    float s = 0.0f;
+    if (threadIdx.x < WARP_SIZE) {
+        for (int k = threadIdx.x; k < n; k += WARP_SIZE) s += p[(long)k * stride];
+        s = warp_sum(s);
+    }
+    return s;
+}
+
+__device__ __forceinline__ float grad_clip_scale(float sumsq, float max_norm) {
+    float norm = sqrtf(sumsq);
+    return (max_norm > 0.0f && norm > max_norm) ? max_norm / (norm + 1e-6f) : 1.0f;
+}
+
 __global__ void k_to_act(const float* x, act_t* y, long n) {
     long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = f2act(x[i]);
@@ -20,16 +48,8 @@ __global__ void k_sumsq_part(const float* g, long n, float* part, int* step) {
     float s = 0.0f;
     for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x)
         s += g[i] * g[i];
-    s = warp_sum(s);
-    __shared__ float sh[NN_BLOCK / WARP_SIZE];
-    int w = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
-    if (lane == 0) sh[w] = s;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float t = 0.0f;
-        for (int i = 0; i < NN_BLOCK / WARP_SIZE; i++) t += sh[i];
-        part[blockIdx.x] = t;
-    }
+    float t = block_sum(s);
+    if (threadIdx.x == 0) part[blockIdx.x] = t;
 }
 
 __device__ __forceinline__ float shrink_perturb(const ShrinkPerturb& sp, float a, uint32_t t, long i) {
@@ -49,49 +69,42 @@ __global__ void k_adam(float* w, act_t* wa, const float* g, float* m, float* v, 
                        const float* sumsq_part, const float* lr_ptr, const int* step, float beta1,
                        float beta2, float eps, float max_norm,
                        const unsigned char* mask, float wd, float out_mult, ShrinkPerturb sp) {
-    __shared__ float total;
-    if (threadIdx.x < WARP_SIZE) {
-        float s = 0.0f;
-        for (int k = threadIdx.x; k < SUMSQ_BLOCKS; k += WARP_SIZE) s += sumsq_part[k];
-        s = warp_sum(s);
-        if (threadIdx.x == 0) total = s;
+    __shared__ float s_clip, s_bc1, s_bc2, s_lr;
+    __shared__ int s_t;
+    float s = warp0_sum_array(sumsq_part, SUMSQ_BLOCKS);
+    if (threadIdx.x == 0) {
+        int t = *step;
+        s_t = t;
+        s_clip = grad_clip_scale(s, max_norm);
+        s_bc1 = 1.0f - powf(beta1, (float)t);
+        s_bc2 = 1.0f - powf(beta2, (float)t);
+        s_lr = *lr_ptr;
     }
     __syncthreads();
     long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    int t = *step;
     if (i >= n || (mask && mask[i] == 1)) return;
-    float norm = sqrtf(total);
-    float clip = (max_norm > 0.0f && norm > max_norm) ? max_norm / (norm + 1e-6f) : 1.0f;
-    float gi = g[i] * clip;
+    float gi = g[i] * s_clip;
     assert(isfinite(gi));
     float mi = beta1 * m[i] + (1.0f - beta1) * gi;
     float vi = beta2 * v[i] + (1.0f - beta2) * gi * gi;
     m[i] = mi;
     v[i] = vi;
-    float bc1 = 1.0f - powf(beta1, (float)t);
-    float bc2 = 1.0f - powf(beta2, (float)t);
-    float lr = *lr_ptr * (mask && mask[i] == 2 ? out_mult : 1.0f);
-    float u = (mi / bc1) / (sqrtf(vi / bc2) + eps);
+    float lr = s_lr * (mask && mask[i] == 2 ? out_mult : 1.0f);
+    float u = (mi / s_bc1) / (sqrtf(vi / s_bc2) + eps);
     float wi = w[i] - lr * (u + (u * w[i] > 0.0f ? wd * w[i] : 0.0f));
-    if (sp.beta != 0.0f) wi = shrink_perturb(sp, wi, (uint32_t)t, i);
+    if (sp.beta != 0.0f) wi = shrink_perturb(sp, wi, (uint32_t)s_t, i);
     w[i] = wi;
     wa[i] = f2act(wi);
 }
 
 // ------------------------------------------------------------ NorMuon kernels
 __global__ void k_nm_gather(float max_norm, float mu, const NmMat* mats, float* X, float* fro) {
-    __shared__ float total;
-    __shared__ float sh[NN_BLOCK / WARP_SIZE];
+    __shared__ float s_clip;
     NmMat mt = mats[blockIdx.y];
-    if (threadIdx.x < WARP_SIZE) {
-        float s = 0.0f;
-        for (int k = threadIdx.x; k < SUMSQ_BLOCKS; k += WARP_SIZE) s += mt.sumsq[k];
-        s = warp_sum(s);
-        if (threadIdx.x == 0) total = s;
-    }
+    float s = warp0_sum_array(mt.sumsq, SUMSQ_BLOCKS);
+    if (threadIdx.x == 0) s_clip = grad_clip_scale(s, max_norm);
     __syncthreads();
-    float norm = sqrtf(total);
-    float clip = (max_norm > 0.0f && norm > max_norm) ? max_norm / (norm + 1e-6f) : 1.0f;
+    float clip = s_clip;
     long rc = (long)mt.R * mt.C;
     float ss = 0.0f;
     for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < rc; i += (long)gridDim.x * blockDim.x) {
@@ -104,26 +117,15 @@ __global__ void k_nm_gather(float max_norm, float mu, const NmMat* mats, float* 
         float us = u * NM_FRO_SCALE;
         ss += us * us;
     }
-    ss = warp_sum(ss);
-    int w = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
-    if (lane == 0) sh[w] = ss;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float t = 0.0f;
-        for (int k = 0; k < NN_BLOCK / WARP_SIZE; k++) t += sh[k];
-        fro[blockIdx.y * NM_FRO_BLOCKS + blockIdx.x] = t;
-    }
+    float t = block_sum(ss);
+    if (threadIdx.x == 0) fro[blockIdx.y * NM_FRO_BLOCKS + blockIdx.x] = t;
 }
 
 __global__ void k_nm_scale(const float* X, ns_t* hX, const NmMat* mats, const float* fro) {
     __shared__ float inv;
     NmMat mt = mats[blockIdx.y];
-    if (threadIdx.x < WARP_SIZE) {
-        float s = 0.0f;
-        for (int k = threadIdx.x; k < NM_FRO_BLOCKS; k += WARP_SIZE) s += fro[blockIdx.y * NM_FRO_BLOCKS + k];
-        s = warp_sum(s);
-        if (threadIdx.x == 0) inv = s > NM_FRO_MIN ? rsqrtf(s) * NM_FRO_SCALE : 0.0f;
-    }
+    float s = warp0_sum_array(fro + blockIdx.y * NM_FRO_BLOCKS, NM_FRO_BLOCKS);
+    if (threadIdx.x == 0) inv = s > NM_FRO_MIN ? rsqrtf(s) * NM_FRO_SCALE : 0.0f;
     __syncthreads();
     int M = mt.M, K = mt.tall ? mt.R : mt.C;
     long hrc = (long)mt.M8 * mt.K8;
@@ -148,14 +150,8 @@ __global__ void k_nm_rows(const ns_t* O, const NmMat* mats, float beta2, float e
         float v = ns2f(o[mt.tall ? (long)c * mt.K8 + r : (long)r * mt.K8 + c]);
         s += v * v;
     }
-    __shared__ float sh[NN_BLOCK / WARP_SIZE];
-    s = warp_sum(s);
-    int w = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
-    if (lane == 0) sh[w] = s;
-    __syncthreads();
+    float t = block_sum(s);
     if (threadIdx.x == 0) {
-        float t = 0.0f;
-        for (int k = 0; k < NN_BLOCK / WARP_SIZE; k++) t += sh[k];
         float* vr = mt.v + r;
         float mom = beta2 * *vr + (1.0f - beta2) * (t / mt.C);
         *vr = mom;
@@ -169,12 +165,8 @@ __global__ void k_nm_apply(const ns_t* O, const NmMat* mats, const float* rowsq,
     __shared__ float factor;
     NmMat mt = mats[blockIdx.y];
     long rc = (long)mt.R * mt.C;
-    if (threadIdx.x < WARP_SIZE) {
-        float s = 0.0f;
-        for (int r = threadIdx.x; r < mt.R; r += WARP_SIZE) s += rowsq[2 * (mt.roff + r)];
-        s = warp_sum(s);
-        if (threadIdx.x == 0) factor = s > 0.0f ? NM_RMS * sqrtf((float)rc / s) : 0.0f;
-    }
+    float s = warp0_sum_array(rowsq + 2 * mt.roff, mt.R, 2);
+    if (threadIdx.x == 0) factor = s > 0.0f ? NM_RMS * sqrtf((float)rc / s) : 0.0f;
     __syncthreads();
     float lr = *mt.lr;
     uint32_t t = mt.sp.beta != 0.0f ? (uint32_t)*mt.step : 0u;
@@ -527,6 +519,17 @@ NmMat* nm_add_matrix(NorMuon* nm, int R, int C) {
     return mt;
 }
 
+static void gpu_alloc_zero(void** p, size_t bytes) {
+    GPU_CHECK(gpuMalloc(p, bytes));
+    GPU_CHECK(gpuMemset(*p, 0, bytes));
+}
+
+template <typename T>
+static void gpu_alloc_copy(T** p, const T* src, size_t count) {
+    GPU_CHECK(gpuMalloc(p, sizeof(T) * count));
+    if (count) GPU_CHECK(gpuMemcpy(*p, src, sizeof(T) * count, gpuMemcpyHostToDevice));
+}
+
 void nm_finalize(NorMuon* nm, GemmLane* lane) {
     gemm_init();
     long xs = 0, hxs = 0, as = 0, rs = 0;
@@ -543,14 +546,10 @@ void nm_finalize(NorMuon* nm, GemmLane* lane) {
     nm->hx_total = hxs;
     xs = xs ? xs : 1, hxs = hxs ? hxs : 1, as = as ? as : 1, rs = rs ? rs : 1;
     GPU_CHECK(gpuMalloc(&nm->X, sizeof(float) * xs));
-    GPU_CHECK(gpuMalloc(&nm->hX, sizeof(ns_t) * hxs));
-    GPU_CHECK(gpuMalloc(&nm->hY, sizeof(ns_t) * hxs));
-    GPU_CHECK(gpuMalloc(&nm->hA, sizeof(ns_t) * as));
-    GPU_CHECK(gpuMalloc(&nm->hW, sizeof(ns_t) * as));
-    GPU_CHECK(gpuMemset(nm->hX, 0, sizeof(ns_t) * hxs));
-    GPU_CHECK(gpuMemset(nm->hY, 0, sizeof(ns_t) * hxs));
-    GPU_CHECK(gpuMemset(nm->hA, 0, sizeof(ns_t) * as));
-    GPU_CHECK(gpuMemset(nm->hW, 0, sizeof(ns_t) * as));
+    gpu_alloc_zero((void**)&nm->hX, sizeof(ns_t) * hxs);
+    gpu_alloc_zero((void**)&nm->hY, sizeof(ns_t) * hxs);
+    gpu_alloc_zero((void**)&nm->hA, sizeof(ns_t) * as);
+    gpu_alloc_zero((void**)&nm->hW, sizeof(ns_t) * as);
     GPU_CHECK(gpuMalloc(&nm->rowsq, sizeof(float) * 2 * rs));
     GPU_CHECK(gpuMalloc(&nm->fro, sizeof(float) * NM_FRO_BLOCKS * (nm->nmat ? nm->nmat : 1)));
     GPU_CHECK(gpuMalloc(&nm->d_mats, sizeof(NmMat) * (nm->nmat ? nm->nmat : 1)));
@@ -753,16 +752,12 @@ void net_alloc(Net* n, long count) {
     n->ps.n = count;
     GPU_CHECK(gpuMalloc(&n->ps.w, sizeof(float) * count));
     GPU_CHECK(gpuMalloc(&n->ps.wa, sizeof(act_t) * count));
-    GPU_CHECK(gpuMalloc(&n->ps.g, sizeof(float) * count));
-    GPU_CHECK(gpuMalloc(&n->ps.m, sizeof(float) * count));
-    GPU_CHECK(gpuMalloc(&n->ps.v, sizeof(float) * count));
+    gpu_alloc_zero((void**)&n->ps.g, sizeof(float) * count);
+    gpu_alloc_zero((void**)&n->ps.m, sizeof(float) * count);
+    gpu_alloc_zero((void**)&n->ps.v, sizeof(float) * count);
     GPU_CHECK(gpuMalloc(&n->sumsq, sizeof(float) * (1 + SUMSQ_BLOCKS)));
-    GPU_CHECK(gpuMalloc(&n->step, sizeof(int)));
+    gpu_alloc_zero((void**)&n->step, sizeof(int));
     GPU_CHECK(gpuMalloc(&n->lr, sizeof(float)));
-    GPU_CHECK(gpuMemset(n->ps.g, 0, sizeof(float) * count));
-    GPU_CHECK(gpuMemset(n->ps.m, 0, sizeof(float) * count));
-    GPU_CHECK(gpuMemset(n->ps.v, 0, sizeof(float) * count));
-    GPU_CHECK(gpuMemset(n->step, 0, sizeof(int)));
 }
 
 void net_free(Net* n) {
@@ -786,12 +781,9 @@ void net_shrink_perturb_init(Net* n, const float* host, const InitDist* d, float
     long N = n->ps.n;
     float* c = (float*)malloc(sizeof(float) * N);
     for (long i = 0; i < N; i++) c[i] = d->u[i] != 0.0f || d->s[i] != 0.0f ? 0.0f : host[i];
-    GPU_CHECK(gpuMalloc(&n->sp.c, sizeof(float) * N));
-    GPU_CHECK(gpuMalloc(&n->sp.u, sizeof(float) * N));
-    GPU_CHECK(gpuMalloc(&n->sp.s, sizeof(float) * N));
-    GPU_CHECK(gpuMemcpy(n->sp.c, c, sizeof(float) * N, gpuMemcpyHostToDevice));
-    GPU_CHECK(gpuMemcpy(n->sp.u, d->u, sizeof(float) * N, gpuMemcpyHostToDevice));
-    GPU_CHECK(gpuMemcpy(n->sp.s, d->s, sizeof(float) * N, gpuMemcpyHostToDevice));
+    gpu_alloc_copy(&n->sp.c, c, (size_t)N);
+    gpu_alloc_copy(&n->sp.u, d->u, (size_t)N);
+    gpu_alloc_copy(&n->sp.s, d->s, (size_t)N);
     free(c);
 }
 

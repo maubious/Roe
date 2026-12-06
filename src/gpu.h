@@ -243,22 +243,24 @@ typedef nvrtcResult gpuRtcResult_t;
 #define WARP_SIZE 32
 #endif
 
-#define GPU_CHECK(x)                                                        \
-    do {                                                                    \
-        gpuError_t err = (x);                                               \
-        if (err != gpuSuccess) {                                            \
-            fprintf(stderr, "%s:%d GPU error %s\n", __FILE__, __LINE__,     \
-                    gpuGetErrorString(err));                                \
-            fflush(stderr);                                                 \
-            _exit(1);                                                       \
-        }                                                                   \
+[[noreturn]] static inline void gpu_die(const char* file, int line, const char* kind, const char* msg,
+                                       const char* hint) {
+    fprintf(stderr, "%s:%d %s error%s%s\n%s", file, line, kind, msg ? " " : "", msg ? msg : "", hint ? hint : "");
+    fflush(stdout);
+    fflush(stderr);
+    _exit(1);
+}
+
+#define GPU_CHECK(x)                                                                                                  \
+    do {                                                                                                              \
+        gpuError_t err = (x);                                                                                         \
+        if (err != gpuSuccess)                                                                                        \
+            gpu_die(__FILE__, __LINE__, "GPU", gpuGetErrorString(err),                                                \
+                    "hint: verify a GPU driver/device is available (check 'nvidia-smi' or 'rocminfo'), "             \
+                    "or use CPU-only flags (--help, --list-envs, --dump-config)\n");                                  \
     } while (0)
 
-#define BLAS_CHECK(x)                                                       \
-    do {                                                                    \
-        if ((x) != BLAS_OK) {                                               \
-            fprintf(stderr, "%s:%d BLAS error\n", __FILE__, __LINE__);      \
-            fflush(stderr);                                                 \
-            _exit(1);                                                       \
-        }                                                                   \
+#define BLAS_CHECK(x)                                                          \
+    do {                                                                       \
+        if ((x) != BLAS_OK) gpu_die(__FILE__, __LINE__, "BLAS", NULL, NULL);   \
     } while (0)
