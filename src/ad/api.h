@@ -221,8 +221,9 @@ Tensor use(Graph&, const Param&, Site s = AD_SITE);
 
 struct Linear : Module {
     Param W, b;
+    int in_dim = 0, out_dim = 0;
     Linear(Module* parent, const std::string& name, int in, int out, Role role = Role::Matrix,
-           Init init = {}, LrMult lr = LrMult::One, Init bias = {Init::Zeros}, int splits = 1);
+           Init init = {}, LrMult lr = LrMult::One, Init bias = {Init::Zeros}, int splits = 1, int align = 8);
     Tensor operator()(Tensor x, DType out = DType::F32, Site s = AD_SITE) const;
 };
 

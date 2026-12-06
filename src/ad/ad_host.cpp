@@ -333,6 +333,31 @@ Group& Registry::group(const char* name) {
     return *groups_.back();
 }
 
+static void init_buffer(float* w, int rows, int cols, const Init& init, Rng& rng) {
+    long n = (long)rows * cols;
+    switch (init.kind) {
+    case Init::UniformFanIn: {
+        float bound = 1.0f / std::sqrt((float)cols);
+        for (long i = 0; i < n; i++) w[i] = (2.0f * rng.uniform() - 1.0f) * bound;
+        break;
+    }
+    case Init::Kaiming:
+        for (long i = 0; i < n; i++) w[i] = rng.normal() * init.a / std::sqrt((float)cols);
+        break;
+    case Init::Normal:
+        for (long i = 0; i < n; i++) w[i] = rng.normal() * init.a;
+        break;
+    case Init::Zeros: break;
+    case Init::Ones:
+        for (long i = 0; i < n; i++) w[i] = 1.0f;
+        break;
+    case Init::Constant:
+        for (long i = 0; i < n; i++) w[i] = init.a;
+        break;
+    case Init::Custom: init.fn(w, n, rng); break;
+    }
+}
+
 void Registry::finalize(uint64_t seed) {
     Rng rng{seed * 0x9E3779B97F4A7C15ull + 1};
     for (auto& g : groups_) {
@@ -345,31 +370,7 @@ void Registry::finalize(uint64_t seed) {
             off += (long)s.rows * s.cols;
         }
         g->w.assign(off, 0.0f);
-        for (ParamSpec& s : g->specs) {
-            float* w = g->w.data() + s.offset;
-            long n = (long)s.rows * s.cols;
-            switch (s.init.kind) {
-            case Init::UniformFanIn: {
-                float bound = 1.0f / std::sqrt((float)s.cols);
-                for (long i = 0; i < n; i++) w[i] = (2.0f * rng.uniform() - 1.0f) * bound;
-                break;
-            }
-            case Init::Kaiming:
-                for (long i = 0; i < n; i++) w[i] = rng.normal() * s.init.a / std::sqrt((float)s.cols);
-                break;
-            case Init::Normal:
-                for (long i = 0; i < n; i++) w[i] = rng.normal() * s.init.a;
-                break;
-            case Init::Zeros: break;
-            case Init::Ones:
-                for (long i = 0; i < n; i++) w[i] = 1.0f;
-                break;
-            case Init::Constant:
-                for (long i = 0; i < n; i++) w[i] = s.init.a;
-                break;
-            case Init::Custom: s.init.fn(w, n, rng); break;
-            }
-        }
+        for (ParamSpec& s : g->specs) init_buffer(g->w.data() + s.offset, s.rows, s.cols, s.init, rng);
         g->finalized = true;
     }
 }
@@ -427,18 +428,38 @@ Tensor use(Graph& g, const Param& p, Site s) {
                                        slot, 0, fl));
 }
 
+static int align_up(int n, int a) { return a > 1 ? ((n + a - 1) / a) * a : n; }
+
+static Init pad_init(Init orig, int rows, int cols, int rows_p, int cols_p) {
+    if ((rows == rows_p && cols == cols_p) || orig.kind == Init::Zeros) return orig;
+    return Init{Init::Custom, 0.0f, [orig, rows, cols, cols_p](float* dst, long, Rng& rng) {
+                    std::vector<float> tmp((size_t)rows * cols, 0.0f);
+                    init_buffer(tmp.data(), rows, cols, orig, rng);
+                    for (int r = 0; r < rows; r++)
+                        for (int c = 0; c < cols; c++) dst[(long)r * cols_p + c] = tmp[(size_t)r * cols + c];
+                }};
+}
+
 Linear::Linear(Module* parent, const std::string& name, int in, int out, Role role, Init init, LrMult lr, Init bias,
-               int splits)
-    : Module(parent, name), W(param("W", out, in, role, init, lr, splits)), b(param("b", 1, out, Role::Vector, bias, lr)) {}
+               int splits, int align)
+    : Module(parent, name), in_dim(in), out_dim(out) {
+    int in_p = align_up(in, align);
+    int out_p = splits == 1 ? align_up(out, align) : out;
+    W = param("W", out_p, in_p, role, pad_init(init, out, in, out_p, in_p), lr, splits);
+    b = param("b", 1, out_p, Role::Vector, pad_init(bias, 1, out, 1, out_p), lr);
+}
 
 Tensor Linear::operator()(Tensor x, DType out, Site s) const {
     detail::GraphImpl& gi = detail::gi_of(x, s);
     Shape xs = x.shape();
-    if (xs[-1] != W.cols) detail::fail(s, "%s: input %s, expected [..., %d]", path().c_str(), detail::shape_str(xs).c_str(), W.cols);
+    if (xs[-1] != in_dim) detail::fail(s, "%s: input %s, expected [..., %d]", path().c_str(), detail::shape_str(xs).c_str(), in_dim);
     if (out == DType::I32 || out == DType::U8) detail::fail(s, "%s: integer output", path().c_str());
     detail::need_float(gi, x.id_, s, "linear");
+    uint32_t xi = W.cols != in_dim ? detail::pad(gi, x.id_, xs.rank - 1, 0, W.cols, s) : x.id_;
     Tensor w = use(x.graph(), W, s), bb = use(x.graph(), b, s);
-    return detail::wrap(gi, detail::mk(gi, Op::Linear, out, detail::with_dim(xs, xs.rank - 1, W.rows), x.id_, w.id_, bb.id_, s));
+    uint32_t y = detail::mk(gi, Op::Linear, out, detail::with_dim(xs, xs.rank - 1, W.rows), xi, w.id_, bb.id_, s);
+    if (W.rows != out_dim) y = detail::slice(gi, y, xs.rank - 1, 0, out_dim, s);
+    return detail::wrap(gi, y);
 }
 
 Mlp::Mlp(Module* parent, const std::string& name, std::vector<int> dims, Role out_role, LrMult out_lr, Init out_bias)
