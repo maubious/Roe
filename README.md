@@ -35,4 +35,4 @@ Override config values on the command line or inspect defaults:
 
 ## Environments
 
-`backburn`, `balatro`, `boxoban`, `breakout`, `cartpole`, `coast`, `fold`, `g2048`, `hazard`, `maze`, `pacman`, `ridge`, `sling`, `switchyard`, `tetris`.
+`backburn`, `balatro`, `boxoban`, `breakout`, `cartpole`, `coast`, `fold`, `g2048`, `hazard`, `maze`, `pacman`, `pong`, `ridge`, `sling`, `switchyard`, `tetris`.
