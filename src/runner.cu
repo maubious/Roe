@@ -349,7 +349,7 @@ const float* policy_runner_act(PolicyRunner* r, const void* host_obs, int rows, 
     p.eps_max = eps;
     p.seed = seed;
     p.step = step;
-    r->pm->decoder->act(&r->qp->prog, r->mask_dev, rows, &p, r->act_dev, act_host, NULL, r->st);
+    r->pm->decoder->act(&r->qp->prog, r->mask_dev, rows, &p, r->act_dev, act_host, NULL, NULL, r->st);
     if (r->model->gru) std::swap(r->h, r->hn);
     return q;
 }

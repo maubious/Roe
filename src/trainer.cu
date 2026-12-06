@@ -56,6 +56,7 @@ static void copy_rollout_fields(Rollout* dst, long dst_row, const Rollout* src, 
                (size_t)rows * src->mask_bytes, st);
     tr_d2d(dst->act + dst_row * src->action_dim, src->act + src_row * src->action_dim,
            sizeof(int) * rows * src->action_dim, st);
+    tr_d2d(dst->mu + dst_row, src->mu + src_row, sizeof(float) * rows, st);
     tr_d2d(dst->expl + dst_row, src->expl + src_row, (size_t)rows, st);
 }
 
@@ -96,7 +97,7 @@ struct Trainer {
     gpuEvent_t ev_roll, ev_learn, ev_snap;
     int N, T, M, epochs, fresh_mb, RC;
     float reward_clip, reward_scale;
-    float gamma, lam, al_alpha, obs_clip, obs_var_eps;
+    float gamma, lam, al_alpha, retrace_tau, obs_clip, obs_var_eps;
     float beta1, beta2, adam_eps, max_grad_norm;
     uint32_t seed, step_counter;
     int normalize_obs, use_graph, async;
@@ -184,7 +185,7 @@ static void rollout_step(Trainer* tr, Rollout* r, int t, int store_prev) {
     qprog_run(tr->q_roll, obs, st, rd ? rd : tr->zero_flags, rt ? rt : tr->zero_flags, tr->h_roll, tr->h_next, mask);
     ExploreParams ep = explorer_params(&tr->explore, tr->seed, tr->step_counter, pv->dones, pv->truncs, tr->ep_step);
     m->snap_pm->decoder->act(&tr->q_roll->prog, mask, N, &ep, r->act + slot * m->action_dim, pv->actions,
-                             r->expl + slot, st);
+                             r->expl + slot, r->mu + slot, st);
     if (m->gru) std::swap(tr->h_roll, tr->h_next);
     GPU_CHECK(gpuEventRecord(tr->ev_roll, st));
     GPU_CHECK(gpuEventSynchronize(tr->ev_roll));
@@ -204,7 +205,8 @@ static void prepare_targets(Trainer* tr, Rollout* r) {
             const QProgram* qp = B == tr->RC ? tr->q_ref : tr->q_ref_last;
             const unsigned char* mask = m->mask_bytes > 0 ? r->mask + off * m->mask_bytes : NULL;
             qprog_run(qp, r->obs + off * m->obs_row_bytes, st, NULL, NULL, NULL, NULL, mask);
-            m->pm->decoder->value(&qp->prog, mask, B, r->act + off * m->action_dim, r->V + off, r->gap + off, st);
+            m->pm->decoder->value(&qp->prog, mask, B, r->act + off * m->action_dim, r->V + off, r->q_act + off,
+                                  r->gap + off, r->pi + off, tr->retrace_tau, st);
         }
     } else {
         int G = tr->RC / N;
@@ -218,11 +220,12 @@ static void prepare_targets(Trainer* tr, Rollout* r) {
             const QProgram* qp = g == G ? tr->q_ref : tr->q_ref_last;
             const unsigned char* mask = m->mask_bytes > 0 ? r->mask + off * m->mask_bytes : NULL;
             qprog_run(qp, r->obs + off * m->obs_row_bytes, st, d, tc, tr->h_ref, NULL, mask);
-            m->pm->decoder->value(&qp->prog, mask, g * N, r->act + off * m->action_dim, r->V + off, r->gap + off, st);
+            m->pm->decoder->value(&qp->prog, mask, g * N, r->act + off * m->action_dim, r->V + off, r->q_act + off,
+                                  r->gap + off, r->pi + off, tr->retrace_tau, st);
         }
     }
-    k_watkins_returns<<<nn_grid(N), NN_BLOCK, 0, st>>>(r->rew, r->done, r->trunc, r->V, r->gap, r->expl, r->ret,
-                                                       tr->T, N, tr->gamma, tr->lam, tr->al_alpha);
+    k_retrace_returns<<<nn_grid(N), NN_BLOCK, 0, st>>>(r->rew, r->done, r->trunc, r->V, r->q_act, r->gap, r->pi, r->mu,
+                                                       r->ret, tr->T, N, tr->gamma, tr->lam, tr->al_alpha);
 }
 
 static void learn_body(Trainer* tr, Rollout* r, int replay, int eager) {
@@ -347,18 +350,23 @@ static ExplMetrics compute_exploration_metrics(const Trainer* tr, int last_train
     const Rollout* lr = &tr->ro[last_trained];
     long TN = (long)tr->T * tr->N;
     std::vector<unsigned char> hexpl(TN);
-    std::vector<float> hdone(TN), htrunc(TN);
+    std::vector<float> hdone(TN), htrunc(TN), hpi(TN), hmu(TN);
     std::vector<int> heps(TN);
     tr_d2h(hexpl.data(), lr->expl, TN);
     tr_d2h(hdone.data(), lr->done, sizeof(float) * TN);
     tr_d2h(htrunc.data(), lr->trunc, sizeof(float) * TN);
+    tr_d2h(hpi.data(), lr->pi, sizeof(float) * TN);
+    tr_d2h(hmu.data(), lr->mu, sizeof(float) * TN);
     tr_d2h(heps.data(), lr->ep_step, sizeof(int) * TN);
     std::vector<int> et;
     et.reserve(TN / 8);
     long n_expl = 0, n_surv4 = 0, n_surv4_den = 0, suf_sum = 0;
+    double cut_sum = 0.0;
     for (int n = 0; n < tr->N; n++) {
         for (int t = 0; t < tr->T; t++) {
             long i = (long)t * tr->N + n;
+            float rho = hpi[i] / fmaxf(hmu[i], 1e-8f);
+            cut_sum += 1.0 - (double)fminf(1.0f, rho);
             if (!hexpl[i]) continue;
             n_expl++;
             et.push_back(heps[i]);
@@ -388,7 +396,7 @@ static ExplMetrics compute_exploration_metrics(const Trainer* tr, int last_train
         }
     }
     em.expl_rate = (double)n_expl / TN;
-    em.cut_rate = em.expl_rate;
+    em.cut_rate = cut_sum / TN;
     if (!et.empty()) {
         std::sort(et.begin(), et.end());
         em.expl_t_p50 = et[et.size() / 2];
@@ -414,6 +422,8 @@ static int trainer_init(Trainer* tr, const EnvPlugin* ep, Config* c) {
     tr->gamma = cfg_float(c, "train.gamma"), tr->reward_clip = cfg_float(c, "train.reward_clip");
     tr->reward_scale = cfg_float(c, "train.reward_scale"), tr->lam = cfg_float(c, "train.lambda");
     tr->al_alpha = cfg_float(c, "pqn.al_alpha");
+    tr->retrace_tau = cfg_float(c, "pqn.retrace_tau");
+    tr_require(tr->retrace_tau >= 0.0f, "pqn.retrace_tau must be >= 0");
     tr->beta1 = cfg_float(c, "train.adam_beta1"), tr->beta2 = cfg_float(c, "train.adam_beta2");
     tr->adam_eps = cfg_float(c, "train.adam_eps"), tr->max_grad_norm = cfg_float(c, "train.max_grad_norm");
     tr->normalize_obs = cfg_int(c, "train.normalize_obs");
@@ -525,7 +535,7 @@ static void trainer_profile(Trainer* tr) {
     qprog_run(tr->q_roll, tr->ro[0].obs, tr->st_learn, tr->zero_flags, tr->zero_flags, tr->h_roll, tr->h_next,
               tr->ro[0].mask);
     ExploreParams prof_ep{};
-    m->snap_pm->decoder->act(&tr->q_roll->prog, tr->ro[0].mask, tr->N, &prof_ep, tr->ro[0].act, NULL, NULL,
+    m->snap_pm->decoder->act(&tr->q_roll->prog, tr->ro[0].mask, tr->N, &prof_ep, tr->ro[0].act, NULL, NULL, NULL,
                              tr->st_learn);
     for (int off = 0; off < tr->M; off += tr->N) {
         int k = std::min(tr->N, tr->M - off);

@@ -157,7 +157,7 @@ struct ExploreParams {
 };
 
 __global__ void k_eps_act(const float* q, const unsigned char* mask, int rows, ActionHeads heads, ExploreParams p,
-                          int* act_dev, int* act_host, unsigned char* expl);
+                          int* act_dev, int* act_host, unsigned char* expl, float* mu);
 __global__ void k_depth_hist(const int* ep_step, long n, int bins, unsigned int* hist);
 void depth_bin_widths(int bins, double* width);
 void host_depth_weights(const double* v, const double* width, int bins, float alpha, float* w);
@@ -182,8 +182,8 @@ ExploreParams explorer_params(const Explorer* ex, uint32_t seed, uint32_t step, 
 void explorer_update_depth(Explorer* ex, const int* ep_step_buf, long total_rows, gpuStream_t st);
 
 // ------------------------------------------------------ Q / targets / buffers
-__global__ void k_max_q(const float* q, const unsigned char* mask, int rows, ActionHeads heads, float* V,
-                        const int* act, float* gap);
+__global__ void k_retrace_q(const float* q, const unsigned char* mask, int rows, ActionHeads heads, float* V,
+                            const int* act, float* q_act, float* gap, float* pi, float target_tau);
 
 __host__ __device__ __forceinline__ float enc_unbiased(const float* tab, const BinSpec& b, float G) {
     if (G <= tab[0]) return -b.R;
@@ -199,9 +199,9 @@ __host__ __device__ __forceinline__ float enc_unbiased(const float* tab, const B
 void hl_gauss_host(float y, BinSpec b, float sigma_ratio, float* out);
 void enc_table_host(BinSpec b, float sigma_ratio, float* tab);
 
-__global__ void k_watkins_returns(const float* rew, const float* done, const float* trunc, const float* V,
-                                  const float* gap, const unsigned char* expl, float* ret, int T, int N,
-                                  float gamma, float lam, float alpha);
+__global__ void k_retrace_returns(const float* rew, const float* done, const float* trunc, const float* V,
+                                  const float* q_act, const float* gap, const float* pi, const float* mu,
+                                  float* ret, int T, int N, float gamma, float lam, float alpha);
 
 struct Rollout {
     int T, N, obs_row_bytes, action_dim, mask_bytes, H;
@@ -209,11 +209,14 @@ struct Rollout {
     unsigned char* mask;
     int* act;
     float* V;
+    float* q_act;
     float* rew;
     float* done;
     float* trunc;
     float* ret;
     float* gap;
+    float* pi;
+    float* mu;
     unsigned char* expl;
     int* ep_step;
     int GL;

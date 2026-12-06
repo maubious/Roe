@@ -416,9 +416,9 @@ struct Decoder : ad::Module {
     virtual bool needs_mask_in_infer() const { return false; }
     virtual bool needs_expl_in_loss() const { return false; }
     virtual void act(const void* prog, const unsigned char* mask_dev, int B, const void* explore, int* act_dev,
-                     int* act_host, unsigned char* expl, void* stream) const = 0;
+                     int* act_host, unsigned char* expl, float* mu_dev, void* stream) const = 0;
     virtual void value(const void* prog, const unsigned char* mask_dev, int B, const int* act_dev, float* V_dev,
-                       float* gap_dev, void* stream) const = 0;
+                       float* q_act_dev, float* gap_dev, float* pi_dev, float target_tau, void* stream) const = 0;
 };
 
 struct FlatQDecoder : Decoder {
@@ -510,14 +510,16 @@ struct FlatQDecoder : Decoder {
     }
 #if defined(__HIPCC__) || defined(__CUDACC__)
     void act(const void* prog, const unsigned char* mask_dev, int B, const void* explore, int* act_dev,
-             int* act_host, unsigned char* expl, void* stream) const override;
+             int* act_host, unsigned char* expl, float* mu_dev, void* stream) const override;
     void value(const void* prog, const unsigned char* mask_dev, int B, const int* act_dev, float* V_dev,
-               float* gap_dev, void* stream) const override;
+               float* q_act_dev, float* gap_dev, float* pi_dev, float target_tau, void* stream) const override;
 #else
-    void act(const void*, const unsigned char*, int, const void*, int*, int*, unsigned char*, void*) const override {
+    void act(const void*, const unsigned char*, int, const void*, int*, int*, unsigned char*, float*,
+             void*) const override {
         assert(false);
     }
-    void value(const void*, const unsigned char*, int, const int*, float*, float*, void*) const override {
+    void value(const void*, const unsigned char*, int, const int*, float*, float*, float*, float*, float,
+               void*) const override {
         assert(false);
     }
 #endif

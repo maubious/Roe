@@ -2721,7 +2721,8 @@ __device__ __forceinline__ float decode_tilt_q(const float* vr, float s_val, con
 __global__ void __launch_bounds__(128) k_balatro_ar_act(
     const float* __restrict__ state, const act_t* __restrict__ keys, const int* __restrict__ counts,
     const float* __restrict__ cond, const unsigned char* __restrict__ mask, int B, ExploreParams ep,
-    int* __restrict__ act_dev, int* __restrict__ act_host, unsigned char* __restrict__ expl_out) {
+    int* __restrict__ act_dev, int* __restrict__ act_host, unsigned char* __restrict__ expl_out,
+    float* __restrict__ mu_out) {
     constexpr int W = 4;
     __shared__ float s_vec[W][32];
     __shared__ int s_act[W][ACTION_STORAGE_SIZE];
@@ -2920,13 +2921,14 @@ __global__ void __launch_bounds__(128) k_balatro_ar_act(
         if (dst_host) dst_host[i] = v;
     }
     if (expl_out && lane == 0) expl_out[row] = (unsigned char)(first_dev >= 0 ? 1 + first_dev : 0);
+    if (mu_out && lane == 0) mu_out[row] = (first_dev >= 0) ? 1e30f : 1.0f;
 }
 
 // Value refresh: evaluates step 0 via monotonic tilt (only 1 or 2 bin decodes per row).
 __global__ void __launch_bounds__(128) k_balatro_ar_value(
     const float* __restrict__ state, const float* __restrict__ v_logits, const float* __restrict__ cond,
     const unsigned char* __restrict__ mask, const int* __restrict__ act_dev, float* __restrict__ V_out,
-    float* __restrict__ gap_out, int B, int K, float R) {
+    float* __restrict__ q_act_out, float* __restrict__ gap_out, float* __restrict__ pi_out, int B, int K, float R) {
     constexpr int W = 4;
     __shared__ float s_bc[MAX_DEC_BINS];
     __shared__ float s_bv[MAX_DEC_BINS];
@@ -2954,9 +2956,11 @@ __global__ void __launch_bounds__(128) k_balatro_ar_value(
     int taken = act_dev ? act_dev[(int64_t)row * ACTION_STORAGE_SIZE] : -1;
 
     float max_q = -INFINITY, taken_q = 0.0f;
+    int best_o = -1;
     if (n_leg == 1) {
         max_q = decode_tilt_q(vr, 0.0f, s_bc, s_bv, K, lane);
         taken_q = max_q;
+        best_o = ctz64(leg);
     } else {
         float u = cond[ROLE_OFFSET + lane];
         float gate = 4.0f / (1.0f + __expf(-u)) - 1.0f;
@@ -2965,7 +2969,6 @@ __global__ void __launch_bounds__(128) k_balatro_ar_value(
         for (uint64_t m = leg; m; m &= m - 1) k_bar += cond[ctz64(m) * 32 + lane];
         k_bar /= (float)n_leg;
         float max_s = -INFINITY, taken_s = 0.0f;
-        int best_o = -1;
         for (uint64_t m = leg; m; m &= m - 1) {
             int o = ctz64(m);
             float sv = warp_sum32(q * (cond[o * 32 + lane] - k_bar)) * INV_SQRT32;
@@ -2976,12 +2979,14 @@ __global__ void __launch_bounds__(128) k_balatro_ar_value(
             if (o == taken) taken_s = sv;
         }
         max_q = decode_tilt_q(vr, max_s, s_bc, s_bv, K, lane);
-        if (act_dev && gap_out)
+        if (act_dev && (gap_out || q_act_out))
             taken_q = (taken == best_o) ? max_q : decode_tilt_q(vr, taken_s, s_bc, s_bv, K, lane);
     }
     if (lane == 0) {
         V_out[row] = max_q;
+        if (q_act_out && act_dev) q_act_out[row] = taken_q;
         if (gap_out && act_dev) gap_out[row] = max_q - taken_q;
+        if (pi_out && act_dev) pi_out[row] = (n_leg == 1 || taken == best_o) ? 1.0f : 0.0f;
     }
 }
 
@@ -3525,24 +3530,25 @@ struct BalatroDecoder : Decoder {
     }
 
     void act(const void* prog_p, const unsigned char* mask_dev, int B, const void* explore_p, int* act_dev,
-             int* act_host, unsigned char* expl, void* stream) const override {
+             int* act_host, unsigned char* expl, float* mu_dev, void* stream) const override {
         assert(mask_dev != NULL);
         const ad::Program& prog = *(const ad::Program*)prog_p;
         const ExploreParams& ep = *(const ExploreParams*)explore_p;
         const float* cond_p = condition.group->dev_w + condition.group->specs[condition.id].offset;
         k_balatro_ar_act<<<(B + 3) / 4, 128, 0, (gpuStream_t)stream>>>(
             (const float*)prog.output("dec_state"), (const act_t*)prog.output("enc_keys"),
-            (const int*)prog.output("enc_counts"), cond_p, mask_dev, B, ep, act_dev, act_host, expl);
+            (const int*)prog.output("enc_counts"), cond_p, mask_dev, B, ep, act_dev, act_host, expl, mu_dev);
     }
 
     void value(const void* prog_p, const unsigned char* mask_dev, int B, const int* act_dev, float* V_dev,
-               float* gap_dev, void* stream) const override {
+               float* q_act_dev, float* gap_dev, float* pi_dev, float target_tau, void* stream) const override {
+        (void)target_tau;
         assert(mask_dev != NULL);
         const ad::Program& prog = *(const ad::Program*)prog_p;
         const float* cond_p = condition.group->dev_w + condition.group->specs[condition.id].offset;
         k_balatro_ar_value<<<(B + 3) / 4, 128, 0, (gpuStream_t)stream>>>(
             (const float*)prog.output("dec_state"), (const float*)prog.output("dec_v"), cond_p, mask_dev, act_dev,
-            V_dev, gap_dev, B, bins.K, bins.R);
+            V_dev, q_act_dev, gap_dev, pi_dev, B, bins.K, bins.R);
     }
 };
 

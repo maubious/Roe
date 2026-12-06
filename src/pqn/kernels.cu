@@ -86,7 +86,7 @@ __device__ __forceinline__ int head_argmax(const float* q, const unsigned char* 
 }
 
 __global__ void k_eps_act(const float* q, const unsigned char* mask, int rows, ActionHeads heads, ExploreParams p,
-                          int* act_dev, int* act_host, unsigned char* expl) {
+                          int* act_dev, int* act_host, unsigned char* expl, float* mu) {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows) return;
     const float* qr = q + (long)row * heads.total;
@@ -102,6 +102,7 @@ __global__ void k_eps_act(const float* q, const unsigned char* mask, int rows, A
         left = p.ez_left[row];
         if ((p.ended_d && p.ended_d[row]) || (p.ended_t && p.ended_t[row])) left = 0;
     }
+    bool was_sticky = (left > 0);
     bool explore = false;
     float u0 = 0.0f;
     if (left == 0 && e > 0.0f) {
@@ -109,11 +110,19 @@ __global__ void k_eps_act(const float* q, const unsigned char* mask, int rows, A
         explore = u0 < e;
     }
     bool deviated = false;
+    float inv_prod_legal = 1.0f;
     for (int h = 0; h < heads.n; h++) {
         int off = heads.offs[h], sz = heads.sizes[h];
         const unsigned char* mh = mr ? mr + off : NULL;
         int g = head_argmax(qr + off, mh, sz);
         assert(g >= 0);
+        int legal_n = sz;
+        if (mh) {
+            legal_n = 0;
+            for (int k = 0; k < sz; k++) legal_n += mh[k] != 0;
+            assert(legal_n > 0);
+        }
+        inv_prod_legal *= 1.0f / (float)legal_n;
         int a = g;
         if (left > 0) {
             a = p.ez_act[row];
@@ -123,9 +132,6 @@ __global__ void k_eps_act(const float* q, const unsigned char* mask, int rows, A
             if (!mh) {
                 a = min((int)(u * sz), sz - 1);
             } else {
-                int legal_n = 0;
-                for (int k = 0; k < sz; k++) legal_n += mh[k] != 0;
-                assert(legal_n > 0);
                 int pick = min((int)(u * legal_n), legal_n - 1);
                 for (int k = 0; k < sz; k++) {
                     if (mh[k] && pick-- == 0) {
@@ -148,6 +154,13 @@ __global__ void k_eps_act(const float* q, const unsigned char* mask, int rows, A
     }
     if (p.ez_left) p.ez_left[row] = left;
     if (expl) expl[row] = deviated ? 1 : 0;
+    if (mu) {
+        if (was_sticky) {
+            mu[row] = 1.0f;
+        } else {
+            mu[row] = deviated ? (e * inv_prod_legal) : ((1.0f - e) + e * inv_prod_legal);
+        }
+    }
 }
 
 __global__ void k_depth_hist(const int* ep_step, long n, int bins, unsigned int* hist) {
@@ -242,23 +255,48 @@ void explorer_update_depth(Explorer* ex, const int* ep_step_buf, long total_rows
 }
 
 // ------------------------------------------------------ Q / targets / buffers
-__global__ void k_max_q(const float* q, const unsigned char* mask, int rows, ActionHeads heads, float* V,
-                        const int* act, float* gap) {
+__global__ void k_retrace_q(const float* q, const unsigned char* mask, int rows, ActionHeads heads, float* V,
+                            const int* act, float* q_act, float* gap, float* pi, float target_tau) {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows) return;
     const float* qr = q + (long)row * heads.total;
     const unsigned char* mr = mask ? mask + (long)row * heads.total : NULL;
-    float vsum = 0.0f, gsum = 0.0f;
+    float vsum = 0.0f, qsum = 0.0f, gsum = 0.0f, pi_prod = 1.0f;
     for (int h = 0; h < heads.n; h++) {
         int off = heads.offs[h], sz = heads.sizes[h];
-        int g = head_argmax(qr + off, mr ? mr + off : NULL, sz);
-        float m = g >= 0 ? qr[off + g] : -INFINITY;
-        vsum += m;
-        if (act && gap) gsum += m - qr[off + act[(long)row * heads.n + h]];
+        const float* qh = qr + off;
+        const unsigned char* mh = mr ? mr + off : NULL;
+        int g = head_argmax(qh, mh, sz);
+        float m = g >= 0 ? qh[g] : -INFINITY;
+        int ah = act ? act[(long)row * heads.n + h] : g;
+        float qa = (ah >= 0 && ah < sz) ? qh[ah] : m;
+        if (target_tau <= 0.0f) {
+            vsum += m;
+            qsum += qa;
+            gsum += m - qa;
+            if (act) pi_prod *= (ah == g) ? 1.0f : 0.0f;
+        } else {
+            float Z = 0.0f, eq_sum = 0.0f;
+            for (int k = 0; k < sz; k++) {
+                if (mh && !mh[k]) continue;
+                float w = expf((qh[k] - m) / target_tau);
+                Z += w;
+                eq_sum += w * qh[k];
+            }
+            float z_safe = fmaxf(Z, 1e-30f);
+            float vh = eq_sum / z_safe;
+            float pih = expf((qa - m) / target_tau) / z_safe;
+            vsum += vh;
+            qsum += qa;
+            gsum += m - qa;
+            if (act) pi_prod *= pih;
+        }
     }
     float inv = 1.0f / (float)heads.n;
     V[row] = vsum * inv;
+    if (act && q_act) q_act[row] = qsum * inv;
     if (act && gap) gap[row] = gsum * inv;
+    if (act && pi) pi[row] = pi_prod;
 }
 
 void hl_gauss_host(float y, BinSpec b, float sigma_ratio, float* out) {
@@ -287,18 +325,18 @@ void enc_table_host(BinSpec b, float sigma_ratio, float* tab) {
     free(p);
 }
 
-__global__ void k_watkins_returns(const float* rew, const float* done, const float* trunc, const float* V,
-                                  const float* gap, const unsigned char* expl, float* ret, int T, int N,
-                                  float gamma, float lam, float alpha) {
+__global__ void k_retrace_returns(const float* rew, const float* done, const float* trunc, const float* V,
+                                  const float* q_act, const float* gap, const float* pi, const float* mu,
+                                  float* ret, int T, int N, float gamma, float lam, float alpha) {
     int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= N) return;
     float G = 0.0f;
     for (int t = T - 1; t >= 0; t--) {
         long i = (long)t * N + n, j = (long)(t + 1) * N + n;
-        float boot = (t == T - 1 || expl[j]) ? V[j] : V[j] + lam * (G - V[j]);
+        float c = (t == T - 1 || trunc[j] > 0.0f) ? 0.0f : lam * fminf(1.0f, pi[j] / fmaxf(mu[j], 1e-8f));
+        float boot = V[j] + c * (G - q_act[j]);
         G = rew[i] + gamma * (1.0f - done[i]) * boot;
         ret[i] = G - alpha * gap[i];
-        if (trunc[i] > 0.0f) G = V[i];
     }
 }
 
@@ -414,31 +452,37 @@ void rollout_alloc(Rollout* r, int T, int N, int obs_row_bytes, int action_dim, 
     if (mask_bytes > 0) GPU_CHECK(gpuMalloc(&r->mask, S * mask_bytes));
     GPU_CHECK(gpuMalloc(&r->act, sizeof(int) * S * action_dim));
     GPU_CHECK(gpuMalloc(&r->V, sizeof(float) * S));
+    GPU_CHECK(gpuMalloc(&r->q_act, sizeof(float) * S));
     GPU_CHECK(gpuMalloc(&r->rew, sizeof(float) * (long)T * N));
     GPU_CHECK(gpuMalloc(&r->done, sizeof(float) * (long)T * N));
     GPU_CHECK(gpuMalloc(&r->trunc, sizeof(float) * (long)T * N));
     GPU_CHECK(gpuMalloc(&r->ret, sizeof(float) * (long)T * N));
     GPU_CHECK(gpuMalloc(&r->gap, sizeof(float) * S));
+    GPU_CHECK(gpuMalloc(&r->pi, sizeof(float) * S));
+    GPU_CHECK(gpuMalloc(&r->mu, sizeof(float) * S));
     GPU_CHECK(gpuMalloc(&r->expl, S));
     GPU_CHECK(gpuMalloc(&r->ep_step, sizeof(int) * (long)T * N));
 }
 
 void rollout_free(Rollout* r) {
-    for (void* p : {(void*)r->h0, (void*)r->obs, (void*)r->mask, (void*)r->act, (void*)r->V, (void*)r->rew,
-                    (void*)r->done, (void*)r->trunc, (void*)r->ret, (void*)r->gap, (void*)r->expl, (void*)r->ep_step})
+    for (void* p : {(void*)r->h0, (void*)r->obs, (void*)r->mask, (void*)r->act, (void*)r->V, (void*)r->q_act,
+                    (void*)r->rew, (void*)r->done, (void*)r->trunc, (void*)r->ret, (void*)r->gap, (void*)r->pi,
+                    (void*)r->mu, (void*)r->expl, (void*)r->ep_step})
         if (p) GPU_CHECK(gpuFree(p));
     memset(r, 0, sizeof(*r));
 }
 
 void FlatQDecoder::act(const void* prog, const unsigned char* mask_dev, int B, const void* explore, int* act_dev,
-                       int* act_host, unsigned char* expl, void* stream) const {
+                       int* act_host, unsigned char* expl, float* mu_dev, void* stream) const {
     const float* q = (const float*)static_cast<const ad::Program*>(prog)->output("q");
     const ExploreParams& p = *static_cast<const ExploreParams*>(explore);
-    k_eps_act<<<nn_grid(B), NN_BLOCK, 0, (gpuStream_t)stream>>>(q, mask_dev, B, heads, p, act_dev, act_host, expl);
+    k_eps_act<<<nn_grid(B), NN_BLOCK, 0, (gpuStream_t)stream>>>(q, mask_dev, B, heads, p, act_dev, act_host, expl,
+                                                                mu_dev);
 }
 
 void FlatQDecoder::value(const void* prog, const unsigned char* mask_dev, int B, const int* act_dev, float* V_dev,
-                         float* gap_dev, void* stream) const {
+                         float* q_act_dev, float* gap_dev, float* pi_dev, float target_tau, void* stream) const {
     const float* q = (const float*)static_cast<const ad::Program*>(prog)->output("q");
-    k_max_q<<<nn_grid(B), NN_BLOCK, 0, (gpuStream_t)stream>>>(q, mask_dev, B, heads, V_dev, act_dev, gap_dev);
+    k_retrace_q<<<nn_grid(B), NN_BLOCK, 0, (gpuStream_t)stream>>>(q, mask_dev, B, heads, V_dev, act_dev, q_act_dev,
+                                                                  gap_dev, pi_dev, target_tau);
 }
