@@ -55,7 +55,7 @@ inline constexpr const char* kConvIx =
     "template <> struct IxT<true> { typedef int T; };\n"
     "typedef IxT<SMALL != 0>::T Ix;\n";
 
-// obs [M, D] (leading P planes of N x N, row-major) -> [M * No * No, P * K * K] act_t.
+// obs [M, D] (leading P planes of N x N, row-major) -> [M * No * No, P * K * K] Type.
 inline Tensor im2col_grid(Tensor x, int P, int N, int K, int stride, int origin = 0, Site site = AD_SITE) {
     using HT = std::vector<HostTensor>;
     assert(x.shape().rank == 2);
@@ -72,10 +72,10 @@ inline Tensor im2col_grid(Tensor x, int P, int N, int K, int stride, int origin 
         {"PAD", pad},             {"OUTR", Nc * KP}, {"TOT_F", M * Nc * KP}, {"TOT_B", M * D},
     };
     const Site fwd_site = AD_SITE;
-    const std::string fwd_dev = std::string(kConvIx) + (use_lds ? R"(__device__ inline void im2col_grid(const act_t* x, act_t* y) {
-__shared__ act_t sx[PIn];
+    const std::string fwd_dev = std::string(kConvIx) + (use_lds ? R"(__device__ inline void im2col_grid(const Type* x, Type* y) {
+__shared__ Type sx[PIn];
 const Ix r = blockIdx.x;
-const act_t* xr = x + r * (Ix)D;
+const Type* xr = x + r * (Ix)D;
 for (int i = threadIdx.x; i < PIn; i += 256) sx[i] = xr[i];
 __syncthreads();
 const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -90,27 +90,27 @@ kp_di[u] = kk / K - PAD;
 kp_dj[u] = kk % K - PAD;
 }
 }
-act_t* yr = y + r * (Ix)OUTR;
+Type* yr = y + r * (Ix)OUTR;
 for (int pos = warp; pos < Nc; pos += 8) {
 const int bi = (pos / No) * S + Org, bj = (pos % No) * S + Org;
-act_t* yp = yr + pos * KP;
+Type* yp = yr + pos * KP;
 #pragma unroll
 for (int u = 0; u < KPU; u++) {
 const int kp = lane + u * 32;
 if (kp < KP) {
 const int ii = bi + kp_di[u], jj = bj + kp_dj[u];
-yp[kp] = ((unsigned)ii < (unsigned)N && (unsigned)jj < (unsigned)N) ? sx[kp_p[u] + ii * N + jj] : (act_t)0;
+yp[kp] = ((unsigned)ii < (unsigned)N && (unsigned)jj < (unsigned)N) ? sx[kp_p[u] + ii * N + jj] : (Type)0;
 }
 }
 }
 }
-)" : R"(__device__ inline void im2col_grid(const act_t* x, act_t* y) {
+)" : R"(__device__ inline void im2col_grid(const Type* x, Type* y) {
 const Ix idx = (Ix)blockIdx.x * 256 + threadIdx.x;
 if (idx >= (Ix)TOT_F) return;
 const Ix kp = idx % (Ix)KP, pos = idx / (Ix)KP, oj = pos % (Ix)No, oi = (pos / (Ix)No) % (Ix)No, r = pos / (Ix)Nc;
 const int p = (int)(kp / KK), kk = (int)(kp % KK), di = kk / K, dj = kk % K;
 const int ii = (int)oi * S + Org + di - PAD, jj = (int)oj * S + Org + dj - PAD;
-y[idx] = ((unsigned)ii < (unsigned)N && (unsigned)jj < (unsigned)N) ? x[r * (Ix)D + (p * N + ii) * N + jj] : (act_t)0;
+y[idx] = ((unsigned)ii < (unsigned)N && (unsigned)jj < (unsigned)N) ? x[r * (Ix)D + (p * N + ii) * N + jj] : (Type)0;
 }
 )");
     const Site dx_site = AD_SITE;
@@ -122,7 +122,7 @@ y[idx] = ((unsigned)ii < (unsigned)N && (unsigned)jj < (unsigned)N) ? x[r * (Ix)
                     detail::for_im2col(M, D, No, P, K, N, stride, origin, pad,
                                        [&](long x_idx, long y_idx) { dxv[x_idx] += dy[y_idx]; });
                 },
-                std::string(kConvIx) + R"(__device__ inline void col2im_grid(const float* dy, float* dx) {
+                std::string(kConvIx) + R"(__device__ inline void col2im_grid(const Type* dy, float* dx) {
 const Ix idx = (Ix)blockIdx.x * 256 + threadIdx.x;
 if (idx >= (Ix)TOT_B) return;
 const Ix d = idx % (Ix)D, r = idx / (Ix)D;
@@ -138,7 +138,7 @@ for (int oi = oi0; oi <= oi1; oi++) {
 const int di = ri - oi * S;
 for (int oj = oj0; oj <= oj1; oj++) {
 const int dj = rj - oj * S;
-acc += dy[((r * (Ix)Nc + oi * No + oj) * P + p) * KK + di * K + dj];
+acc += type2f(dy[((r * (Ix)Nc + oi * No + oj) * P + p) * KK + di * K + dj]);
 }
 }
 dx[idx] = acc;
@@ -146,11 +146,11 @@ dx[idx] = acc;
 )",
                 0,
                 nullptr,
-                0u,
+                1u,
                 consts,
                 dx_site};
     ExternOp fwd{"im2col_grid",
-                 {{Shape{(int)(M * Nc), (int)KP}, DType::Act}},
+                 {{Shape{(int)(M * Nc), (int)KP}, DType::Type}},
                  [=](const HT& in, HT& out) {
                      const auto& xv = in[0].v;
                      auto& yv = out[0].v;
@@ -168,7 +168,7 @@ dx[idx] = acc;
     return extern_op(fwd, {x}, site)[0];
 }
 
-// NHWC depthwise K x K conv: x [M * N * N, C], w [K * K, C] -> y [M * No * No, C] f32.
+// NHWC depthwise K x K conv: x [M * N * N, C], w [K * K, C] -> y [M * No * No, C] Type.
 inline Tensor dwconv2d(Tensor x, Tensor w, int N, int K, int stride, Site site = AD_SITE) {
     using HT = std::vector<HostTensor>;
     assert(x.shape().rank == 2 && w.shape().rank == 2);
@@ -194,7 +194,7 @@ inline Tensor dwconv2d(Tensor x, Tensor w, int N, int K, int stride, Site site =
     };
     const Site dx_site = AD_SITE;
     ExternOp dx{"dwconv_dx",
-                {{x.shape(), DType::F32}},
+                {{x.shape(), DType::Type}},
                 [=](const HT& in, HT& out) {
                     const auto &dy = in[0].v, &wv = in[1].v;
                     auto& dxv = out[0].v;
@@ -214,8 +214,8 @@ inline Tensor dwconv2d(Tensor x, Tensor w, int N, int K, int stride, Site site =
                                     }
                                 }
                 },
-                std::string(kConvIx) + R"(__device__ inline void dwconv_dx(const act_t* dy, const act_t* w, float* dx) {
-__shared__ act_t sdy[Nc * CT_DX], sw[KK * CT_DX];
+                std::string(kConvIx) + R"(__device__ inline void dwconv_dx(const Type* dy, const Type* w, Type* dx) {
+__shared__ Type sdy[Nc * CT_DX], sw[KK * CT_DX];
 const Ix r = (Ix)blockIdx.x / (Ix)nCT_DX;
 const int c0 = (int)(blockIdx.x % nCT_DX) * (int)CT_DX;
 const int cw = c0 + CT_DX <= C ? (int)CT_DX : (int)(C - c0);
@@ -237,11 +237,11 @@ const int dyr = oi * No * cw + lc;
 for (int dj = (jj + PAD) % S; dj < K; dj += S) {
 const int oj = (jj + PAD - dj) / S;
 if ((unsigned)oj < (unsigned)No)
-acc += act2f(sw[(di * K + dj) * cw + lc]) * act2f(sdy[dyr + oj * cw]);
+acc += type2f(sw[(di * K + dj) * cw + lc]) * type2f(sdy[dyr + oj * cw]);
 }
 }
 }
-if (nCT_DX == 1) dx[dxb + t] = acc; else dx[dxb + pos * C + lc] = acc;
+if (nCT_DX == 1) dx[dxb + t] = f2type(acc); else dx[dxb + pos * C + lc] = f2type(acc);
 }
 }
 )",
@@ -261,8 +261,8 @@ if (nCT_DX == 1) dx[dxb + t] = acc; else dx[dxb + pos * C + lc] = acc;
                             pv[(g * KK + k) * C + c] += dy[y_pos * C + c] * xv[x_pos * C + c];
                     });
                 },
-                std::string(kConvIx) + R"(__device__ inline void dwconv_dw(const act_t* dy, const act_t* x, float* part) {
-__shared__ act_t sx[In * CT_DW], sdy[Nc * CT_DW];
+                std::string(kConvIx) + R"(__device__ inline void dwconv_dw(const Type* dy, const Type* x, float* part) {
+__shared__ Type sx[In * CT_DW], sdy[Nc * CT_DW];
 const Ix g = (Ix)blockIdx.x / (Ix)nCT_DW;
 const int c0 = (int)(blockIdx.x % nCT_DW) * (int)CT_DW;
 const int cw = c0 + CT_DW <= C ? (int)CT_DW : (int)(C - c0);
@@ -301,7 +301,7 @@ float s = acc[u];
 for (int oi = oi0; oi < oi1; oi++) {
 const int dyr = oi * No * cw + lc, xr = (oi * S + di - PAD) * N * cw + lc;
 for (int oj = oj0; oj < oj1; oj++)
-s += act2f(sdy[dyr + oj * cw]) * act2f(sx[xr + (oj * S + dj - PAD) * cw]);
+s += type2f(sdy[dyr + oj * cw]) * type2f(sx[xr + (oj * S + dj - PAD) * cw]);
 }
 acc[u] = s;
 }
@@ -322,7 +322,7 @@ if (idx < nkc) part[(g * KK + u_k[u]) * C + c0 + u_lc[u]] = acc[u];
                 dw_site};
     const Site fwd_site = AD_SITE;
     ExternOp fwd{"dwconv_fwd",
-                 {{Shape{(int)(M * Nc), (int)C}, DType::F32}},
+                 {{Shape{(int)(M * Nc), (int)C}, DType::Type}},
                  [=](const HT& in, HT& out) {
                      const auto &xv = in[0].v, &wv = in[1].v;
                      auto& yv = out[0].v;
@@ -331,8 +331,8 @@ if (idx < nkc) part[(g * KK + u_k[u]) * C + c0 + u_lc[u]] = acc[u];
                              yv[y_pos * C + c] += wv[k * C + c] * xv[x_pos * C + c];
                      });
                  },
-                 std::string(kConvIx) + R"(__device__ inline void dwconv_fwd(const act_t* x, const act_t* w, float* y) {
-__shared__ act_t sx[In * CT_F], sw[KK * CT_F];
+                 std::string(kConvIx) + R"(__device__ inline void dwconv_fwd(const Type* x, const Type* w, Type* y) {
+__shared__ Type sx[In * CT_F], sw[KK * CT_F];
 const Ix r = (Ix)blockIdx.x / (Ix)nCT_F;
 const int c0 = (int)(blockIdx.x % nCT_F) * (int)CT_F;
 const int cw = c0 + CT_F <= C ? (int)CT_F : (int)(C - c0);
@@ -355,11 +355,11 @@ const int xr = ii * N * cw + lc;
 for (int dj = 0; dj < K; dj++) {
 const int jj = bj + dj;
 if ((unsigned)jj < (unsigned)N)
-acc += act2f(sw[(di * K + dj) * cw + lc]) * act2f(sx[xr + jj * cw]);
+acc += type2f(sw[(di * K + dj) * cw + lc]) * type2f(sx[xr + jj * cw]);
 }
 }
 }
-if (nCT_F == 1) y[yb + t] = acc; else y[yb + pos * C + lc] = acc;
+if (nCT_F == 1) y[yb + t] = f2type(acc); else y[yb + pos * C + lc] = f2type(acc);
 }
 }
 )",

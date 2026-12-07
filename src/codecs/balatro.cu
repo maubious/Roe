@@ -880,7 +880,7 @@ __host__ __device__ __forceinline__ float global_scalar_value(const unsigned cha
 template <typename Real, typename T>
 __host__ __device__ __forceinline__ Real load_embed(const T* p, int idx) {
     if constexpr (sizeof(T) == sizeof(double)) return (Real)p[idx];
-    else return (Real)act2f(p[idx]);
+    else return (Real)type2f(p[idx]);
 }
 
 template <typename Real, typename T>
@@ -1062,13 +1062,13 @@ __host__ __device__ __forceinline__ void fill_special_raw(
 }
 
 struct FwdEmitAct {
-    const act_t* te;
+    const Type* te;
     int d;
     float& z;
     __host__ __device__ __forceinline__ void operator()(int row, float w) const {
-        z += w * act2f(te[row * TOKEN_DIM + d]);
+        z += w * type2f(te[row * TOKEN_DIM + d]);
     }
-    __host__ __device__ __forceinline__ void operator()(int row) const { z += act2f(te[row * TOKEN_DIM + d]); }
+    __host__ __device__ __forceinline__ void operator()(int row) const { z += type2f(te[row * TOKEN_DIM + d]); }
 };
 
 struct FwdEmitF64 {
@@ -1124,7 +1124,7 @@ __host__ __device__ __forceinline__ void emit_special_embed_terms(int loc, int e
         if ((flags >> f) & 1) emit(TOKEN_FLAG_ROW + f);
 }
 
-__global__ void encode_globals_kernel(act_t* __restrict__ pooled, const act_t* __restrict__ state_embed,
+__global__ void encode_globals_kernel(Type* __restrict__ pooled, const Type* __restrict__ state_embed,
                                       const unsigned char* __restrict__ obs, int B, int obs_size) {
     int b = blockIdx.x;
     if (b >= B) return;
@@ -1141,60 +1141,60 @@ __global__ void encode_globals_kernel(act_t* __restrict__ pooled, const act_t* _
     for (int i = threadIdx.x; i < 52; i += blockDim.x) {
         int slot_off = deck_base + i * (int)sizeof(PlainDeckView);
         pooled[(int64_t)b * TOTAL + OFF_DECK + i * 4 + 0] =
-            f2act((float)read_u16(obs, in, slot_off + offsetof(PlainDeckView, unseen)) / 4.0f);
+            f2type((float)read_u16(obs, in, slot_off + offsetof(PlainDeckView, unseen)) / 4.0f);
         pooled[(int64_t)b * TOTAL + OFF_DECK + i * 4 + 1] =
-            f2act((float)read_u16(obs, in, slot_off + offsetof(PlainDeckView, discard)) / 4.0f);
+            f2type((float)read_u16(obs, in, slot_off + offsetof(PlainDeckView, discard)) / 4.0f);
         pooled[(int64_t)b * TOTAL + OFF_DECK + i * 4 + 2] =
-            f2act((float)read_u16(obs, in, slot_off + offsetof(PlainDeckView, played_unseen)) / 4.0f);
+            f2type((float)read_u16(obs, in, slot_off + offsetof(PlainDeckView, played_unseen)) / 4.0f);
         pooled[(int64_t)b * TOTAL + OFF_DECK + i * 4 + 3] =
-            f2act((float)read_u16(obs, in, slot_off + offsetof(PlainDeckView, played_discard)) / 4.0f);
+            f2type((float)read_u16(obs, in, slot_off + offsetof(PlainDeckView, played_discard)) / 4.0f);
     }
 
     for (int rec = threadIdx.x; rec < HAND_COUNT; rec += blockDim.x) {
         int record = offsetof(Observation, poker_hands) + rec * (int)sizeof(PokerHandStat);
         pooled[(int64_t)b * TOTAL + OFF_POKER + rec * 6 + 0] =
-            f2act((float)read_byte(obs, in, record + offsetof(PokerHandStat, visible)));
+            f2type((float)read_byte(obs, in, record + offsetof(PokerHandStat, visible)));
         pooled[(int64_t)b * TOTAL + OFF_POKER + rec * 6 + 1] =
-            f2act((float)read_byte(obs, in, record + offsetof(PokerHandStat, level)) / 8.0f);
+            f2type((float)read_byte(obs, in, record + offsetof(PokerHandStat, level)) / 8.0f);
         pooled[(int64_t)b * TOTAL + OFF_POKER + rec * 6 + 2] =
-            f2act(read_f32(obs, in, record + offsetof(PokerHandStat, chips_log2)) / 16.0f);
+            f2type(read_f32(obs, in, record + offsetof(PokerHandStat, chips_log2)) / 16.0f);
         pooled[(int64_t)b * TOTAL + OFF_POKER + rec * 6 + 3] =
-            f2act(read_f32(obs, in, record + offsetof(PokerHandStat, mult_log2)) / 16.0f);
+            f2type(read_f32(obs, in, record + offsetof(PokerHandStat, mult_log2)) / 16.0f);
         pooled[(int64_t)b * TOTAL + OFF_POKER + rec * 6 + 4] =
-            f2act((float)read_u16(obs, in, record + offsetof(PokerHandStat, total_plays)) / 32.0f);
+            f2type((float)read_u16(obs, in, record + offsetof(PokerHandStat, total_plays)) / 32.0f);
         pooled[(int64_t)b * TOTAL + OFF_POKER + rec * 6 + 5] =
-            f2act((float)read_byte(obs, in, record + offsetof(PokerHandStat, round_plays)) / 8.0f);
+            f2type((float)read_byte(obs, in, record + offsetof(PokerHandStat, round_plays)) / 8.0f);
     }
 
     for (int bit = threadIdx.x; bit < 64; bit += blockDim.x) {
         int byte = read_byte(obs, in, base + offsetof(ObservationGlobals, redeemed_vouchers_mask) + (bit >> 3));
-        pooled[(int64_t)b * TOTAL + OFF_VOUCHER + bit] = f2act((float)((byte >> (bit & 7)) & 1));
+        pooled[(int64_t)b * TOTAL + OFF_VOUCHER + bit] = f2type((float)((byte >> (bit & 7)) & 1));
     }
 
     for (int i = threadIdx.x; i < COUNT_FEATURES; i += blockDim.x) {
         int raw = i < 7 ? read_byte(obs, in, d_kCountOffsets[i]) : read_u16(obs, in, d_kCountOffsets[i]);
-        pooled[(int64_t)b * TOTAL + OFF_COUNTS + i] = f2act((float)raw * d_kCountScales[i]);
+        pooled[(int64_t)b * TOTAL + OFF_COUNTS + i] = f2type((float)raw * d_kCountScales[i]);
     }
 
     for (int local = threadIdx.x; local < 48; local += blockDim.x) {
         float val = (local < 24)
                         ? ((blind >= 0 && blind < 31) ? blind_sig_value(&d_BLIND_SIGNATURES[blind], local) : 0.0f)
                         : ((boss >= 0 && boss < 31) ? blind_sig_value(&d_BLIND_SIGNATURES[boss], local - 24) : 0.0f);
-        pooled[(int64_t)b * TOTAL + OFF_BLIND_SIG + local] = f2act(val);
+        pooled[(int64_t)b * TOTAL + OFF_BLIND_SIG + local] = f2type(val);
     }
 
     for (int local = threadIdx.x; local < GLOBALS_FEATURES; local += blockDim.x) {
         float value = read_global_feature<float>(obs, in, base, state_embed, local, deck, blind, boss, voucher,
                                                    tarot, pending);
-        pooled[(int64_t)b * TOTAL + OFF_GLOBALS + local] = f2act(value);
+        pooled[(int64_t)b * TOTAL + OFF_GLOBALS + local] = f2type(value);
     }
 }
 
 template <int Threads>
 __global__ void __launch_bounds__(Threads, 4) encode_tokens_kernel(
-    act_t* __restrict__ pooled, act_t* __restrict__ keys, int* __restrict__ counts_out,
-    int* __restrict__ relu_mask, int* __restrict__ pool_argmax, const act_t* __restrict__ token_w,
-    const act_t* __restrict__ token_b, const act_t* __restrict__ token_embed,
+    Type* __restrict__ pooled, Type* __restrict__ keys, int* __restrict__ counts_out,
+    int* __restrict__ relu_mask, int* __restrict__ pool_argmax, const Type* __restrict__ token_w,
+    const Type* __restrict__ token_b, const Type* __restrict__ token_embed,
     const unsigned char* __restrict__ obs, int B, int obs_size) {
     static_assert(Threads == 64);
     constexpr int TOKEN_WARPS = Threads / 32;
@@ -1227,7 +1227,7 @@ __global__ void __launch_bounds__(Threads, 4) encode_tokens_kernel(
     for (int i = threadIdx.x; i < TOKEN_WARPS * RANK_MEMORY_FEATURES; i += blockDim.x)
         ((float*)rank_memory)[i] = 0.0f;
     for (int i = threadIdx.x; i < UNPOOLED_SLOTS * TOKEN_DIM; i += blockDim.x)
-        pooled[(int64_t)b * TOTAL + OFF_SLOTS + i] = f2act(0.0f);
+        pooled[(int64_t)b * TOTAL + OFF_SLOTS + i] = f2type(0.0f);
     __syncthreads();
 
     int total = s_total;
@@ -1263,10 +1263,10 @@ __global__ void __launch_bounds__(Threads, 4) encode_tokens_kernel(
         int suit = playing ? id & 0xFF : 0;
         bool visible_rs = playing && !(flags & PUBLIC_CARD_FACEDOWN) && enh != ENHANCEMENT_STONE && rank >= 2 && rank <= 14;
 
-        float z = act2f(token_b[lane]);
+        float z = type2f(token_b[lane]);
         if (playing && visible_rs) {
-            float r_emb = act2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + lane]);
-            float s_emb = act2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + lane]);
+            float r_emb = type2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + lane]);
+            float s_emb = type2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + lane]);
             z += r_emb + s_emb + r_emb * s_emb;
         }
         int kind = entity_kind(playing, id, d_CONSUMABLE_SIGNATURES);
@@ -1275,7 +1275,7 @@ __global__ void __launch_bounds__(Threads, 4) encode_tokens_kernel(
             s_hand_counts, d_CONSUMABLE_SIGNATURES, d_JOKER_SIGNATURES, FwdEmitAct{token_embed, lane, z});
         int tw_row = (kind * TOKEN_DIM + lane) * RAW_DIM;
 #pragma unroll
-        for (int k = 0; k < RAW_DIM; ++k) z += act2f(token_w[tw_row + k]) * s_raw[warp][k];
+        for (int k = 0; k < RAW_DIM; ++k) z += type2f(token_w[tw_row + k]) * s_raw[warp][k];
         float token_value = fmaxf(z, 0.0f);
         if (relu_mask) {
             uint32_t mask = BALLOT_32(token_value > 0.0f);
@@ -1283,11 +1283,11 @@ __global__ void __launch_bounds__(Threads, 4) encode_tokens_kernel(
         }
         float fact = hand_fact_value(sec, playing, flags, enh, rank, suit, s_hand_counts, lane);
         if (keys) {
-            keys[((int64_t)b * KEY_CAP + slot) * KEY_DIM + lane] = f2act(token_value);
-            keys[((int64_t)b * KEY_CAP + slot) * KEY_DIM + 32 + lane] = f2act(fact);
+            keys[((int64_t)b * KEY_CAP + slot) * KEY_DIM + lane] = f2type(token_value);
+            keys[((int64_t)b * KEY_CAP + slot) * KEY_DIM + 32 + lane] = f2type(fact);
         }
         int us = unpooled_slot(sec, local);
-        if (us >= 0) pooled[(int64_t)b * TOTAL + OFF_SLOTS + us * TOKEN_DIM + lane] = f2act(token_value);
+        if (us >= 0) pooled[(int64_t)b * TOTAL + OFF_SLOTS + us * TOKEN_DIM + lane] = f2type(token_value);
         hand_facts[warp][lane] += fact;
         s_pool_sum[warp][sec][lane] += token_value;
         if (sec == ZONE_HAND && visible_rs) rank_memory[warp][rank - 2][lane] += token_value;
@@ -1312,12 +1312,12 @@ __global__ void __launch_bounds__(Threads, 4) encode_tokens_kernel(
         seal = SHFL_IDX(seal, 0);
         flags = SHFL_IDX(flags, 0);
         location = SHFL_IDX(location, 0);
-        float rv = act2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + lane]);
-        float sv = act2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + lane]);
-        float z = act2f(token_b[lane]) + rv + sv + rv * sv;
+        float rv = type2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + lane]);
+        float sv = type2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + lane]);
+        float z = type2f(token_b[lane]) + rv + sv + rv * sv;
         emit_special_embed_terms(location, enh, ed, seal, flags, FwdEmitAct{token_embed, lane, z});
 #pragma unroll
-        for (int k = 0; k < RAW_DIM; ++k) z += act2f(token_w[lane * RAW_DIM + k]) * s_raw[warp][k];
+        for (int k = 0; k < RAW_DIM; ++k) z += type2f(token_w[lane * RAW_DIM + k]) * s_raw[warp][k];
         s_special_sum[warp][lane] += fmaxf(z, 0.0f);
         SYNC_WARP();
     }
@@ -1334,27 +1334,27 @@ __global__ void __launch_bounds__(Threads, 4) encode_tokens_kernel(
         unsigned long long packed = s_pool_max[i >> 5][i & 31];
         float value = __uint_as_float((unsigned int)(packed >> 32));
         int slot = packed ? (int)(UINT_MAX - (unsigned int)packed) : -1;
-        pooled[(int64_t)b * TOTAL + OFF_MAX_POOL + i] = f2act(value);
+        pooled[(int64_t)b * TOTAL + OFF_MAX_POOL + i] = f2type(value);
         if (pool_argmax) pool_argmax[(int64_t)b * MAX_POOL_FEATURES + i] = slot;
     }
     for (int i = threadIdx.x; i < RANK_MEMORY_FEATURES; i += blockDim.x) {
         float value = 0.0f;
         for (int w = 0; w < TOKEN_WARPS; ++w) value += ((float*)rank_memory[w])[i];
-        pooled[(int64_t)b * TOTAL + OFF_RANK_MEMORY + i] = f2act(value / 4.0f);
+        pooled[(int64_t)b * TOTAL + OFF_RANK_MEMORY + i] = f2type(value / 4.0f);
     }
     if (threadIdx.x < 32) {
         float value = 0.0f;
         for (int w = 0; w < TOKEN_WARPS; ++w) value += hand_facts[w][threadIdx.x];
-        pooled[(int64_t)b * TOTAL + OFF_HAND_FACTS + threadIdx.x] = f2act(value / 8.0f);
+        pooled[(int64_t)b * TOTAL + OFF_HAND_FACTS + threadIdx.x] = f2type(value / 8.0f);
     }
     for (int c = threadIdx.x; c < POOLED_FEATURES; c += blockDim.x) {
         int sec = c >> 5, d = c & 31, cnt = s_counts[sec];
-        pooled[(int64_t)b * TOTAL + OFF_POOLED + c] = f2act(cnt > 0 ? s_pool_sum[0][sec][d] / (float)cnt : 0.0f);
+        pooled[(int64_t)b * TOTAL + OFF_POOLED + c] = f2type(cnt > 0 ? s_pool_sum[0][sec][d] / (float)cnt : 0.0f);
     }
     if (threadIdx.x < SPECIAL_FEATURES)
-        pooled[(int64_t)b * TOTAL + OFF_SPECIAL + threadIdx.x] = f2act(s_special_sum[0][threadIdx.x] / 16.0f);
+        pooled[(int64_t)b * TOTAL + OFF_SPECIAL + threadIdx.x] = f2type(s_special_sum[0][threadIdx.x] / 16.0f);
     for (int d = threadIdx.x; d < HAND_SUM_FEATURES; d += blockDim.x)
-        pooled[(int64_t)b * TOTAL + OFF_HAND_SUM + d] = f2act(s_pool_sum[0][ZONE_HAND][d] / 8.0f);
+        pooled[(int64_t)b * TOTAL + OFF_HAND_SUM + d] = f2type(s_pool_sum[0][ZONE_HAND][d] / 8.0f);
 }
 
 static constexpr int ENC_TW_N = TOKEN_KINDS * TOKEN_DIM * RAW_DIM;
@@ -1386,10 +1386,10 @@ __global__ void ba_fxp_to_f32_kernel(float* __restrict__ d_tw, float* __restrict
 
 template <int stripes, int Threads>
 __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
-    const float* __restrict__ d_pooled, const float* __restrict__ key_grad, const int* __restrict__ counts_data,
+    const Type* __restrict__ d_pooled, const float* __restrict__ key_grad, const int* __restrict__ counts_data,
     const int* __restrict__ relu_mask, const int* __restrict__ pool_argmax, long* __restrict__ token_w_acc,
     long* __restrict__ token_b_acc, long* __restrict__ token_embed_acc, long* __restrict__ state_embed_acc,
-    const act_t* __restrict__ token_w, const act_t* __restrict__ token_b, const act_t* __restrict__ token_embed,
+    const Type* __restrict__ token_w, const Type* __restrict__ token_b, const Type* __restrict__ token_embed,
     const unsigned char* __restrict__ obs, int obs_size, int B) {
     int stripe = blockIdx.x % stripes;
     token_w_acc += (long)stripe * ENC_TW_N;
@@ -1406,6 +1406,7 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
 
     int b = blockIdx.x;
     if (b >= B) return;
+    auto dp = [&](int off) { return type2f(d_pooled[(int64_t)b * TOTAL + off]); };
     int64_t in = (int64_t)b * obs_size;
     if (threadIdx.x < POOL_SECTIONS) s_counts[threadIdx.x] = counts_data[b * POOL_SECTIONS + threadIdx.x];
     if (threadIdx.x == 0) {
@@ -1426,35 +1427,35 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
         int octet = lane >> 3, sub = lane & 7;
         if (octet == 0) {
             int deck = read_byte(obs, in, base + offsetof(ObservationGlobals, deck_id));
-            float gd = d_pooled[(int64_t)b * TOTAL + OFF_DECK_EMBED + sub];
+            float gd = dp(OFF_DECK_EMBED + sub);
             if (gd != 0.0f)
                 ba_fxp_atomic_add(&state_embed_acc[(STATE_DECK_ROW + (deck < DECK_EMBED_ROWS ? deck : 0)) * 8 + sub], gd);
             int blind = read_u16(obs, in, base + offsetof(ObservationGlobals, blind_id));
-            float gb = d_pooled[(int64_t)b * TOTAL + OFF_BLIND_EMBED + sub];
+            float gb = dp(OFF_BLIND_EMBED + sub);
             if (gb != 0.0f)
                 ba_fxp_atomic_add(&state_embed_acc[(STATE_BLIND_ROW + (blind < BLIND_COUNT ? blind : 0)) * 8 + sub], gb);
         } else if (octet == 1) {
             int boss = read_u16(obs, in, base + offsetof(ObservationGlobals, next_boss_id));
-            float gb = d_pooled[(int64_t)b * TOTAL + OFF_BOSS_EMBED + sub];
+            float gb = dp(OFF_BOSS_EMBED + sub);
             if (gb != 0.0f)
                 ba_fxp_atomic_add(&state_embed_acc[(STATE_BLIND_ROW + (boss < BLIND_COUNT ? boss : 0)) * 8 + sub], gb);
             int voucher = read_u16(obs, in, base + offsetof(ObservationGlobals, next_voucher_id));
             int v_idx = (voucher >= CENTER_V_ANTIMATTER && voucher <= CENTER_V_WASTEFUL)
                             ? (voucher - CENTER_V_ANTIMATTER + 1) : 0;
-            float gv = d_pooled[(int64_t)b * TOTAL + OFF_VOUCHER_EMBED + sub];
+            float gv = dp(OFF_VOUCHER_EMBED + sub);
             if (gv != 0.0f) ba_fxp_atomic_add(&state_embed_acc[(STATE_VOUCHER_ROW + v_idx) * 8 + sub], gv);
         } else if (octet == 2) {
             int tarot = read_u16(obs, in, base + offsetof(ObservationGlobals, last_tarot_planet));
-            float gt = d_pooled[(int64_t)b * TOTAL + OFF_TAROT_EMBED + sub];
+            float gt = dp(OFF_TAROT_EMBED + sub);
             if (gt != 0.0f)
                 ba_fxp_atomic_add(&state_embed_acc[(STATE_TAROT_ROW + (tarot < CENTER_COUNT ? tarot : 0)) * 8 + sub], gt);
             int lock_raw = read_byte(obs, in, base + offsetof(ObservationGlobals, blind_only_hand));
-            float gl = d_pooled[(int64_t)b * TOTAL + OFF_LOCK_EMBED + sub];
+            float gl = dp(OFF_LOCK_EMBED + sub);
             if (gl != 0.0f)
                 ba_fxp_atomic_add(&state_embed_acc[(STATE_LOCK_ROW + (lock_raw < HAND_COUNT ? lock_raw : HAND_COUNT)) * 8 + sub], gl);
         } else {
             uint32_t hm = read_u16(obs, in, base + offsetof(ObservationGlobals, blind_hands_mask)) & 0x0FFFu;
-            float gh = d_pooled[(int64_t)b * TOTAL + OFF_PLAYED_HANDS + sub];
+            float gh = dp(OFF_PLAYED_HANDS + sub);
             if (gh != 0.0f) {
                 while (hm) {
                     int h = ctz32(hm);
@@ -1463,7 +1464,7 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
                 }
             }
             uint32_t pm = read_u16(obs, in, base + offsetof(ObservationGlobals, planet_usage_mask)) & 0x0FFFu;
-            float gp = d_pooled[(int64_t)b * TOTAL + OFF_PLANET_USAGE + sub];
+            float gp = dp(OFF_PLANET_USAGE + sub);
             if (gp != 0.0f) {
                 while (pm) {
                     int h = ctz32(pm);
@@ -1473,17 +1474,17 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
             }
             if (sub < 4) {
                 int sm = read_byte(obs, in, base + offsetof(ObservationGlobals, blind_skipped_mask));
-                float gs = d_pooled[(int64_t)b * TOTAL + OFF_SKIP_EMBED + sub];
+                float gs = dp(OFF_SKIP_EMBED + sub);
                 if (gs != 0.0f)
                     for (int s = 0; s < 3; ++s)
                         if ((sm >> s) & 1) ba_fxp_atomic_add(&state_embed_acc[(STATE_SKIP_ROW + s) * 8 + sub], gs);
                 int atag = read_byte(obs, in, base + offsetof(ObservationGlobals, active_tag));
-                float gat = d_pooled[(int64_t)b * TOTAL + OFF_TAG_EMBED + sub];
+                float gat = dp(OFF_TAG_EMBED + sub);
                 if (gat != 0.0f)
                     ba_fxp_atomic_add(&state_embed_acc[(STATE_TAG_ROW + (atag < TAG_COUNT ? atag : 0)) * 8 + sub], gat);
                 for (int bi = 0; bi < 2; ++bi) {
                     int btag = read_byte(obs, in, base + offsetof(ObservationGlobals, blind_tags) + bi);
-                    float gbt = d_pooled[(int64_t)b * TOTAL + OFF_BLIND_TAGS + bi * 4 + sub];
+                    float gbt = dp(OFF_BLIND_TAGS + bi * 4 + sub);
                     if (gbt != 0.0f)
                         ba_fxp_atomic_add(&state_embed_acc[(STATE_TAG_ROW + (btag < TAG_COUNT ? btag : 0)) * 8 + sub], gbt);
                 }
@@ -1494,15 +1495,15 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
     if (threadIdx.x < 8) {
         int s = threadIdx.x;
         int pending = read_u16(obs, in, base + offsetof(ObservationGlobals, pending_free_pack_id));
-        float gp = d_pooled[(int64_t)b * TOTAL + OFF_PENDING_EMBED + s];
+        float gp = dp(OFF_PENDING_EMBED + s);
         if (gp != 0.0f)
             ba_fxp_atomic_add(&state_embed_acc[(STATE_TAROT_ROW + (pending < CENTER_COUNT ? pending : 0)) * 8 + s], gp);
         int most = read_byte(obs, in, base + offsetof(ObservationGlobals, most_played_hand));
-        float gm = d_pooled[(int64_t)b * TOTAL + OFF_MOST_PLAYED + s];
+        float gm = dp(OFF_MOST_PLAYED + s);
         if (gm != 0.0f)
             ba_fxp_atomic_add(&state_embed_acc[(STATE_LOCK_ROW + (most < HAND_COUNT ? most : HAND_COUNT)) * 8 + s], gm);
         int last = read_byte(obs, in, base + offsetof(ObservationGlobals, last_hand_type));
-        float gl = d_pooled[(int64_t)b * TOTAL + OFF_LAST_HAND + s];
+        float gl = dp(OFF_LAST_HAND + s);
         if (gl != 0.0f)
             ba_fxp_atomic_add(&state_embed_acc[(STATE_LOCK_ROW + (last < HAND_COUNT ? last : HAND_COUNT)) * 8 + s], gl);
         static constexpr int offs[5] = {
@@ -1515,12 +1516,12 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
             int val = read_byte(obs, in, base + offs[t]);
             bool is_suit = (t == 0 || t == 2 || t == 4);
             int row = is_suit ? (STATE_SUIT_ROW + (val < 4 ? val : 0)) : (STATE_RANK_ROW + (val < 15 ? val : 0));
-            float gt = d_pooled[(int64_t)b * TOTAL + outs[t] + s];
+            float gt = dp(outs[t] + s);
             if (gt != 0.0f) ba_fxp_atomic_add(&state_embed_acc[row * 8 + s], gt);
         }
         for (int item = 0; item < 3; ++item) {
             int hand = read_byte(obs, in, base + offsetof(ObservationGlobals, orbital_hands) + item);
-            float go = d_pooled[(int64_t)b * TOTAL + OFF_ORBITAL + item * 8 + s];
+            float go = dp(OFF_ORBITAL + item * 8 + s);
             if (go != 0.0f)
                 ba_fxp_atomic_add(&state_embed_acc[(STATE_LOCK_ROW + (hand < HAND_COUNT ? hand : HAND_COUNT)) * 8 + s], go);
         }
@@ -1557,23 +1558,23 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
         int suit = is_playing ? id & 0xFF : 0;
         bool visible_rs = is_playing && !(flags & PUBLIC_CARD_FACEDOWN) && enh != ENHANCEMENT_STONE && rank >= 2 && rank <= 14;
 
-        float g = d_pooled[(int64_t)b * TOTAL + OFF_POOLED + sec * TOKEN_DIM + d] / (float)s_counts[sec];
-        if (sec == ZONE_HAND) g += d_pooled[(int64_t)b * TOTAL + OFF_HAND_SUM + d] / 8.0f;
+        float g = dp(OFF_POOLED + sec * TOKEN_DIM + d) / (float)s_counts[sec];
+        if (sec == ZONE_HAND) g += dp(OFF_HAND_SUM + d) / 8.0f;
         int max_section = sec == ZONE_HAND ? 0 : sec == ZONE_JOKER ? 1 : sec == ZONE_CONSUMABLE ? 2
                           : sec == ZONE_SHOP_MAIN ? 3 : -1;
         if (max_section >= 0 && pool_argmax[(int64_t)b * MAX_POOL_FEATURES + max_section * TOKEN_DIM + d] == slot)
-            g += d_pooled[(int64_t)b * TOTAL + OFF_MAX_POOL + max_section * TOKEN_DIM + d];
+            g += dp(OFF_MAX_POOL + max_section * TOKEN_DIM + d);
         if (sec == ZONE_HAND && visible_rs)
-            g += d_pooled[(int64_t)b * TOTAL + OFF_RANK_MEMORY + (rank - 2) * TOKEN_DIM + d] / 4.0f;
+            g += dp(OFF_RANK_MEMORY + (rank - 2) * TOKEN_DIM + d) / 4.0f;
         int us = unpooled_slot(sec, local);
-        if (us >= 0) g += d_pooled[(int64_t)b * TOTAL + OFF_SLOTS + us * TOKEN_DIM + d];
+        if (us >= 0) g += dp(OFF_SLOTS + us * TOKEN_DIM + d);
         if (key_grad) g += key_grad[((int64_t)b * KEY_CAP + slot) * KEY_DIM + d];
         uint32_t rmask = (uint32_t)relu_mask[(int64_t)b * KEY_CAP + slot];
         if (((rmask >> d) & 1u) == 0 || g == 0.0f) continue;
 
         if (is_playing && visible_rs) {
-            float r_emb = act2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d]);
-            float s_emb = act2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d]);
+            float r_emb = type2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d]);
+            float s_emb = type2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d]);
             ba_fxp_atomic_add(&token_embed_acc[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d], g * (1.0f + s_emb));
             ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d], g * (1.0f + r_emb));
         }
@@ -1605,14 +1606,14 @@ __global__ void __launch_bounds__(Threads, 4) ba_token_backward_kernel(
         seal = SHFL_IDX(seal, 0);
         flags = SHFL_IDX(flags, 0);
         location = SHFL_IDX(location, 0);
-        float rv = act2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d]);
-        float sv = act2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d]);
-        float z = act2f(token_b[d]) + rv + sv + rv * sv;
+        float rv = type2f(token_embed[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d]);
+        float sv = type2f(token_embed[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d]);
+        float z = type2f(token_b[d]) + rv + sv + rv * sv;
         emit_special_embed_terms(location, enh, ed, seal, flags,
-                                 [&](int row) { z += act2f(token_embed[row * TOKEN_DIM + d]); });
+                                 [&](int row) { z += type2f(token_embed[row * TOKEN_DIM + d]); });
 #pragma unroll
-        for (int k = 0; k < RAW_DIM; ++k) z += act2f(token_w[d * RAW_DIM + k]) * raw[warp][k];
-        float g = d_pooled[(int64_t)b * TOTAL + OFF_SPECIAL + d] / 16.0f;
+        for (int k = 0; k < RAW_DIM; ++k) z += type2f(token_w[d * RAW_DIM + k]) * raw[warp][k];
+        float g = dp(OFF_SPECIAL + d) / 16.0f;
         if (z <= 0.0f || g == 0.0f) continue;
         ba_fxp_atomic_add(&token_embed_acc[(TOKEN_RANK_ROW + rank) * TOKEN_DIM + d], g * (1.0f + sv));
         ba_fxp_atomic_add(&token_embed_acc[(TOKEN_SUIT_ROW + suit) * TOKEN_DIM + d], g * (1.0f + rv));
@@ -1970,8 +1971,8 @@ struct BalatroEncoder : Encoder {
         ad::ExternOp op;
         op.name = "balatro_enc";
         op.act_mask = 0x1Eu;
-        op.outputs = {{{B, TOTAL}, ad::DType::Act},
-                      {{B, KEY_CAP, KEY_DIM}, ad::DType::Act},
+        op.outputs = {{{B, TOTAL}, ad::DType::Type},
+                      {{B, KEY_CAP, KEY_DIM}, ad::DType::Type},
                       {{B, POOL_SECTIONS}, ad::DType::I32},
                       {{B, KEY_CAP}, ad::DType::I32},
                       {{B, MAX_POOL_SECTIONS, TOKEN_DIM}, ad::DType::I32}};
@@ -1979,12 +1980,12 @@ struct BalatroEncoder : Encoder {
         op.launch = [B](const ad::LaunchCtx& ctx) {
             gpuStream_t st = (gpuStream_t)ctx.stream;
             const auto* obs_p = (const unsigned char*)ctx.in[0];
-            const auto* tw_p = (const act_t*)ctx.in[1];
-            const auto* tb_p = (const act_t*)ctx.in[2];
-            const auto* te_p = (const act_t*)ctx.in[3];
-            const auto* se_p = (const act_t*)ctx.in[4];
-            auto* pooled_p = (act_t*)ctx.out[0];
-            auto* keys_p = (act_t*)ctx.out[1];
+            const auto* tw_p = (const Type*)ctx.in[1];
+            const auto* tb_p = (const Type*)ctx.in[2];
+            const auto* te_p = (const Type*)ctx.in[3];
+            const auto* se_p = (const Type*)ctx.in[4];
+            auto* pooled_p = (Type*)ctx.out[0];
+            auto* keys_p = (Type*)ctx.out[1];
             auto* counts_p = (int*)ctx.out[2];
             auto* rmask_p = (int*)ctx.out[3];
             auto* argmax_p = (int*)ctx.out[4];
@@ -2005,7 +2006,7 @@ struct BalatroEncoder : Encoder {
             long sc_bytes = (long)ENCODER_STRIPES * ENC_ACC_TOTAL * (long)sizeof(long);
             ad::ExternOp bop;
             bop.name = "balatro_enc_bwd";
-            bop.act_mask = 0x1Eu;
+            bop.act_mask = 0x11Eu;
             bop.outputs = {{{TOKEN_KINDS * TOKEN_DIM, RAW_DIM}, ad::DType::F32},
                            {{TOKEN_DIM}, ad::DType::F32},
                            {{TOKEN_EMBED_ROWS * TOKEN_DIM}, ad::DType::F32},
@@ -2022,9 +2023,9 @@ struct BalatroEncoder : Encoder {
                 long* se_acc = te_acc + (long)ENCODER_STRIPES * ENC_TE_N;
                 const float* dk = has_dk ? (const float*)ctx.in[9] : nullptr;
                 ba_token_backward_kernel<ENCODER_STRIPES, 64><<<B, 64, 0, st>>>(
-                    (const float*)ctx.in[8], dk, (const int*)ctx.in[5], (const int*)ctx.in[6], (const int*)ctx.in[7],
-                    tw_acc, tb_acc, te_acc, se_acc, (const act_t*)ctx.in[1], (const act_t*)ctx.in[2],
-                    (const act_t*)ctx.in[3], (const unsigned char*)ctx.in[0], (int)sizeof(Observation), B);
+                    (const Type*)ctx.in[8], dk, (const int*)ctx.in[5], (const int*)ctx.in[6], (const int*)ctx.in[7],
+                    tw_acc, tb_acc, te_acc, se_acc, (const Type*)ctx.in[1], (const Type*)ctx.in[2],
+                    (const Type*)ctx.in[3], (const unsigned char*)ctx.in[0], (int)sizeof(Observation), B);
                 ba_fxp_to_f32_kernel<ENCODER_STRIPES><<<(ENC_ACC_TOTAL + 255) / 256, 256, 0, st>>>(
                     (float*)ctx.out[0], (float*)ctx.out[1], (float*)ctx.out[2], (float*)ctx.out[3], acc);
             };
@@ -2235,7 +2236,7 @@ __device__ __forceinline__ void bwd_action_cond(const float* cond, float* s_vec,
 
 // Stage 1 Forward: pointer scalar scores per substep + per-substep loss weights (respecting expl cut).
 __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
-    const float* __restrict__ state, const act_t* __restrict__ keys, const int* __restrict__ counts,
+    const float* __restrict__ state, const Type* __restrict__ keys, const int* __restrict__ counts,
     const float* __restrict__ cond, const float* __restrict__ base_w, const int* __restrict__ actions,
     const unsigned char* __restrict__ mask, const unsigned char* __restrict__ expl, float* __restrict__ scores_out,
     float* __restrict__ step_w_out, int M) {
@@ -2254,7 +2255,7 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
     SYNC_WARP();
 
     const float* st = state + (int64_t)row * DECODER_STATE;
-    const act_t* kr = keys + (int64_t)row * KEY_CAP * KEY_DIM;
+    const Type* kr = keys + (int64_t)row * KEY_CAP * KEY_DIM;
     const int* cr = counts + (int64_t)row * POOL_SECTIONS;
     const int* ar = actions + (int64_t)row * ACTION_STORAGE_SIZE;
     const unsigned char* mr = mask + (int64_t)row * POLICY_MASK_SIZE;
@@ -2263,7 +2264,7 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
     ActionCtx cx = make_action_ctx(ar, cr, mr);
 
     s_vec[warp][0][lane] = cond[cx.type * 32 + lane];
-    if (cx.valid_choice) s_vec[warp][1][lane] = act2f(kr[(token_start(cr, cx.pzone) + cx.choice) * KEY_DIM + lane]);
+    if (cx.valid_choice) s_vec[warp][1][lane] = type2f(kr[(token_start(cr, cx.pzone) + cx.choice) * KEY_DIM + lane]);
     if (cx.valid_count) s_vec[warp][2][lane] = cond[(ACTION_TYPE_COUNT + cx.sel_count) * 32 + lane];
     SYNC_WARP();
 
@@ -2295,7 +2296,7 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
             bool is_reo_acc = (step > BASE_ACTION_HEADS && step < ORDER_JOKER_OFFSET) || (step > ORDER_JOKER_OFFSET);
             if (is_card_acc || is_reo_acc) {
                 s_vec[warp][0][lane] = is_card_acc ? (card_sum / (float)(step - 3))
-                                                   : act2f(kr[(s.key_base + ar[step - 1]) * KEY_DIM + lane]);
+                                                   : type2f(kr[(s.key_base + ar[step - 1]) * KEY_DIM + lane]);
                 SYNC_WARP();
 #pragma unroll
                 for (int a = 0; a < 32; ++a) acc_val += cond[ACC_OFFSET + a * 32 + lane] * s_vec[warp][0][a];
@@ -2311,16 +2312,16 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
             float k_bar = 0.0f, f_bar = 0.0f;
             for (uint64_t m = s.legal; m; m &= m - 1) {
                 int o = ctz64(m);
-                k_bar += s.is_cat ? cond[(s.key_base + o) * 32 + lane] : act2f(kr[(s.key_base + o) * KEY_DIM + lane]);
-                if (s.has_fact) f_bar += act2f(kr[(s.key_base + o) * KEY_DIM + 32 + lane]);
+                k_bar += s.is_cat ? cond[(s.key_base + o) * 32 + lane] : type2f(kr[(s.key_base + o) * KEY_DIM + lane]);
+                if (s.has_fact) f_bar += type2f(kr[(s.key_base + o) * KEY_DIM + 32 + lane]);
             }
             float inv_n = 1.0f / (float)n_leg;
             k_bar *= inv_n;
             f_bar *= inv_n;
             int chosen = ar[step];
             assert(chosen >= 0 && chosen < s.options && ((s.legal >> chosen) & 1ULL));
-            float k_ch = s.is_cat ? cond[(s.key_base + chosen) * 32 + lane] : act2f(kr[(s.key_base + chosen) * KEY_DIM + lane]);
-            float f_ch = s.has_fact ? act2f(kr[(s.key_base + chosen) * KEY_DIM + 32 + lane]) : 0.0f;
+            float k_ch = s.is_cat ? cond[(s.key_base + chosen) * 32 + lane] : type2f(kr[(s.key_base + chosen) * KEY_DIM + lane]);
+            float f_ch = s.has_fact ? type2f(kr[(s.key_base + chosen) * KEY_DIM + 32 + lane]) : 0.0f;
             float h_d = (step >= 1 ? gate * base_w[step * 32 + lane] : 0.0f) + q * (k_ch - k_bar) + fq * (f_ch - f_bar);
             float s_val = warp_sum32(h_d) * INV_SQRT32;
             if (lane == 0) {
@@ -2333,8 +2334,8 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
             }
         }
         if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < cx.sel_count) {
-            card_sum += act2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + lane]);
-            fact_sum += act2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + 32 + lane]);
+            card_sum += type2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + lane]);
+            fact_sum += type2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + 32 + lane]);
         }
     }
     n_game = SHFL_IDX(n_game, 0);
@@ -2350,7 +2351,7 @@ __global__ void __launch_bounds__(128) balatro_dec_scores_fwd_kernel(
 
 // Stage 1 Backward: persistent grid-stride (G = min(240, M) blocks, 1 warp/block).
 __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
-    const float* __restrict__ state, const act_t* __restrict__ keys, const int* __restrict__ counts,
+    const float* __restrict__ state, const Type* __restrict__ keys, const int* __restrict__ counts,
     const float* __restrict__ cond, const float* __restrict__ base_w, const int* __restrict__ actions,
     const unsigned char* __restrict__ mask, const float* __restrict__ d_scores, float* __restrict__ d_state,
     float* __restrict__ d_keys, long* __restrict__ cond_parts, long* __restrict__ base_parts, int M) {
@@ -2363,7 +2364,7 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
 
     for (int row = blockIdx.x; row < M; row += gridDim.x) {
         const float* st = state + (int64_t)row * DECODER_STATE;
-        const act_t* kr = keys + (int64_t)row * KEY_CAP * KEY_DIM;
+        const Type* kr = keys + (int64_t)row * KEY_CAP * KEY_DIM;
         const int* cr = counts + (int64_t)row * POOL_SECTIONS;
         const int* ar = actions + (int64_t)row * ACTION_STORAGE_SIZE;
         const unsigned char* mr = mask + (int64_t)row * POLICY_MASK_SIZE;
@@ -2385,7 +2386,7 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
         ActionCtx cx = make_action_ctx(ar, cr, mr);
 
         s_vec[0][lane] = cond[cx.type * 32 + lane];
-        if (cx.valid_choice) s_vec[1][lane] = act2f(kr[(token_start(cr, cx.pzone) + cx.choice) * KEY_DIM + lane]);
+        if (cx.valid_choice) s_vec[1][lane] = type2f(kr[(token_start(cr, cx.pzone) + cx.choice) * KEY_DIM + lane]);
         if (cx.valid_count) s_vec[2][lane] = cond[(ACTION_TYPE_COUNT + cx.sel_count) * 32 + lane];
         SYNC_WARP();
         float a_val = 0.0f, c_val = 0.0f, cnt_val = 0.0f;
@@ -2422,7 +2423,7 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
                 bool is_reo_acc = (step > BASE_ACTION_HEADS && step < ORDER_JOKER_OFFSET) || (step > ORDER_JOKER_OFFSET);
                 if (is_card_acc || is_reo_acc) {
                     s_vec[0][lane] = is_card_acc ? (card_sum / (float)(step - 3))
-                                                 : act2f(kr[(s.key_base + ar[step - 1]) * KEY_DIM + lane]);
+                                                 : type2f(kr[(s.key_base + ar[step - 1]) * KEY_DIM + lane]);
                     SYNC_WARP();
 #pragma unroll
                     for (int a = 0; a < 32; ++a) acc_val += cond[ACC_OFFSET + a * 32 + lane] * s_vec[0][a];
@@ -2437,16 +2438,16 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
                 float k_bar = 0.0f, f_bar = 0.0f;
                 for (uint64_t m = s.legal; m; m &= m - 1) {
                     int o = ctz64(m);
-                    k_bar += s.is_cat ? cond[(s.key_base + o) * 32 + lane] : act2f(kr[(s.key_base + o) * KEY_DIM + lane]);
-                    if (s.has_fact) f_bar += act2f(kr[(s.key_base + o) * KEY_DIM + 32 + lane]);
+                    k_bar += s.is_cat ? cond[(s.key_base + o) * 32 + lane] : type2f(kr[(s.key_base + o) * KEY_DIM + lane]);
+                    if (s.has_fact) f_bar += type2f(kr[(s.key_base + o) * KEY_DIM + 32 + lane]);
                 }
                 float inv_n = 1.0f / (float)n_leg;
                 k_bar *= inv_n;
                 f_bar *= inv_n;
                 int chosen = ar[step];
                 float k_ch = s.is_cat ? cond[(s.key_base + chosen) * 32 + lane]
-                                      : act2f(kr[(s.key_base + chosen) * KEY_DIM + lane]);
-                float f_ch = s.has_fact ? act2f(kr[(s.key_base + chosen) * KEY_DIM + 32 + lane]) : 0.0f;
+                                      : type2f(kr[(s.key_base + chosen) * KEY_DIM + lane]);
+                float f_ch = s.has_fact ? type2f(kr[(s.key_base + chosen) * KEY_DIM + 32 + lane]) : 0.0f;
                 float bw = step >= 1 ? base_w[step * 32 + lane] : 0.0f;
 
                 float dq = g_h * (k_ch - k_bar);
@@ -2505,8 +2506,8 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
                 }
             }
             if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < cx.sel_count) {
-                card_sum += act2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + lane]);
-                fact_sum += act2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + 32 + lane]);
+                card_sum += type2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + lane]);
+                fact_sum += type2f(kr[(cx.hand_start + ar[step]) * KEY_DIM + 32 + lane]);
             }
         }
 
@@ -2523,7 +2524,7 @@ __global__ void __launch_bounds__(32) balatro_dec_scores_bwd_kernel(
                         cx.type * 32, lane);
         if (cx.valid_choice) {
             int ce = token_start(cr, cx.pzone) + cx.choice;
-            bwd_action_cond(cond, s_vec[0], s_du, d_action_choice, act2f(kr[ce * KEY_DIM + lane]), c_parts, dk,
+            bwd_action_cond(cond, s_vec[0], s_du, d_action_choice, type2f(kr[ce * KEY_DIM + lane]), c_parts, dk,
                             ce * KEY_DIM, lane);
         }
         if (cx.valid_count) {
@@ -2719,7 +2720,7 @@ __device__ __forceinline__ float decode_tilt_q(const float* vr, float s_val, con
 }
 
 __global__ void __launch_bounds__(128) k_balatro_ar_act(
-    const float* __restrict__ state, const act_t* __restrict__ keys, const int* __restrict__ counts,
+    const float* __restrict__ state, const Type* __restrict__ keys, const int* __restrict__ counts,
     const float* __restrict__ cond, const unsigned char* __restrict__ mask, int B, ExploreParams ep,
     int* __restrict__ act_dev, int* __restrict__ act_host, unsigned char* __restrict__ expl_out,
     float* __restrict__ mu_out) {
@@ -2744,7 +2745,7 @@ __global__ void __launch_bounds__(128) k_balatro_ar_act(
     SYNC_WARP();
 
     const float* st = state + (int64_t)row * DECODER_STATE;
-    const act_t* kr = keys + (int64_t)row * KEY_CAP * KEY_DIM;
+    const Type* kr = keys + (int64_t)row * KEY_CAP * KEY_DIM;
     const int* cr = counts + (int64_t)row * POOL_SECTIONS;
 
     bool explore_row = false, target_reorder = false, explore_cards = false;
@@ -2793,7 +2794,7 @@ __global__ void __launch_bounds__(128) k_balatro_ar_act(
             bool is_reo_acc = (step > BASE_ACTION_HEADS && step < ORDER_JOKER_OFFSET) || (step > ORDER_JOKER_OFFSET);
             if (is_card_acc || is_reo_acc) {
                 s_vec[warp][lane] = is_card_acc ? (card_sum / (float)(step - 3))
-                                                : act2f(kr[(s.key_base + ar[step - 1]) * KEY_DIM + lane]);
+                                                : type2f(kr[(s.key_base + ar[step - 1]) * KEY_DIM + lane]);
                 SYNC_WARP();
 #pragma unroll
                 for (int a = 0; a < 32; ++a) acc_val += cond[ACC_OFFSET + a * 32 + lane] * s_vec[warp][a];
@@ -2812,8 +2813,8 @@ __global__ void __launch_bounds__(128) k_balatro_ar_act(
             float best_s = -INFINITY;
             for (uint64_t m = s.legal; m; m &= m - 1) {
                 int o = ctz64(m);
-                float ko = s.is_cat ? cond[(s.key_base + o) * 32 + lane] : act2f(kr[(s.key_base + o) * KEY_DIM + lane]);
-                float fo = s.has_fact ? act2f(kr[(s.key_base + o) * KEY_DIM + 32 + lane]) : 0.0f;
+                float ko = s.is_cat ? cond[(s.key_base + o) * 32 + lane] : type2f(kr[(s.key_base + o) * KEY_DIM + lane]);
+                float fo = s.has_fact ? type2f(kr[(s.key_base + o) * KEY_DIM + 32 + lane]) : 0.0f;
                 float sv = warp_sum32(q * ko + fq * fo);
                 if (lane == 0 && (best_o < 0 || sv > best_s)) {
                     best_s = sv;
@@ -2894,7 +2895,7 @@ __global__ void __launch_bounds__(128) k_balatro_ar_act(
         } else if (step == 1) {
             int pzone = ba_primary_zone(sampled_type);
             if (pzone >= 0 && chosen >= 0 && chosen < cr[pzone]) {
-                s_vec[warp][lane] = act2f(kr[(token_start(cr, pzone) + chosen) * KEY_DIM + lane]);
+                s_vec[warp][lane] = type2f(kr[(token_start(cr, pzone) + chosen) * KEY_DIM + lane]);
                 SYNC_WARP();
                 c_val = 0.0f;
 #pragma unroll
@@ -2908,8 +2909,8 @@ __global__ void __launch_bounds__(128) k_balatro_ar_act(
 #pragma unroll
             for (int a = 0; a < 32; ++a) cnt_val += cond[ACTION_OFFSET + a * 32 + lane] * s_vec[warp][a];
         } else if (step >= 3 && step < BASE_ACTION_HEADS && step - 3 < sel_count) {
-            card_sum += act2f(kr[(hand_start + chosen) * KEY_DIM + lane]);
-            fact_sum += act2f(kr[(hand_start + chosen) * KEY_DIM + 32 + lane]);
+            card_sum += type2f(kr[(hand_start + chosen) * KEY_DIM + lane]);
+            fact_sum += type2f(kr[(hand_start + chosen) * KEY_DIM + 32 + lane]);
         }
     }
 
@@ -3434,7 +3435,7 @@ struct BalatroDecoder : Decoder {
         sop.grid = (M + 3) / 4;
         sop.launch = [M](const ad::LaunchCtx& ctx) {
             balatro_dec_scores_fwd_kernel<<<(M + 3) / 4, 128, 0, (gpuStream_t)ctx.stream>>>(
-                (const float*)ctx.in[0], (const act_t*)ctx.in[1], (const int*)ctx.in[2], (const float*)ctx.in[3],
+                (const float*)ctx.in[0], (const Type*)ctx.in[1], (const int*)ctx.in[2], (const float*)ctx.in[3],
                 (const float*)ctx.in[4], (const int*)ctx.in[5], (const unsigned char*)ctx.in[6],
                 (const unsigned char*)ctx.in[7], (float*)ctx.out[0], (float*)ctx.out[1], M);
         };
@@ -3464,7 +3465,7 @@ struct BalatroDecoder : Decoder {
                 long* base_parts = (long*)(sc + cond_bytes);
                 GPU_CHECK(gpuMemsetAsync(sc, 0, (size_t)(cond_bytes + base_bytes), st));
                 balatro_dec_scores_bwd_kernel<<<G, 32, 0, st>>>(
-                    (const float*)ctx.in[0], (const act_t*)ctx.in[1], (const int*)ctx.in[2], (const float*)ctx.in[3],
+                    (const float*)ctx.in[0], (const Type*)ctx.in[1], (const int*)ctx.in[2], (const float*)ctx.in[3],
                     (const float*)ctx.in[4], (const int*)ctx.in[5], (const unsigned char*)ctx.in[6],
                     (const float*)ctx.in[7], (float*)ctx.out[0], (float*)ctx.out[1], cond_parts, base_parts, M);
                 int tot = (int)(n_cond + n_base);
@@ -3536,7 +3537,7 @@ struct BalatroDecoder : Decoder {
         const ExploreParams& ep = *(const ExploreParams*)explore_p;
         const float* cond_p = condition.group->dev_w + condition.group->specs[condition.id].offset;
         k_balatro_ar_act<<<(B + 3) / 4, 128, 0, (gpuStream_t)stream>>>(
-            (const float*)prog.output("dec_state"), (const act_t*)prog.output("enc_keys"),
+            (const float*)prog.output("dec_state"), (const Type*)prog.output("enc_keys"),
             (const int*)prog.output("enc_counts"), cond_p, mask_dev, B, ep, act_dev, act_host, expl, mu_dev);
     }
 

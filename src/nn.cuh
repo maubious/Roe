@@ -47,7 +47,7 @@ static inline uint64_t nn_rng_next(uint64_t* s) {
 struct ParamStore {
     long n;
     float* w;
-    act_t* wa;
+    Type* wa;
     float* g;
     float* m;
     float* v;
@@ -64,9 +64,9 @@ struct ShrinkPerturb {
     float beta;
 };
 
-__global__ void k_to_act(const float* x, act_t* y, long n);
+__global__ void k_to_type(const float* x, Type* y, long n);
 __global__ void k_sumsq_part(const float* g, long n, float* part, int* step);
-__global__ void k_adam(float* w, act_t* wa, const float* g, float* m, float* v, long n,
+__global__ void k_adam(float* w, Type* wa, const float* g, float* m, float* v, long n,
                        const float* sumsq_part, const float* lr_ptr, const int* step, float beta1,
                        float beta2, float eps, float max_norm,
                        const unsigned char* mask = NULL, float wd = 0.0f, float out_mult = 1.0f,

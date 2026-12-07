@@ -131,7 +131,7 @@ Tensor concat(Tensor a, Tensor b, int axis, Site s) {
     for (int k = 0; ok && k < sa.rank; k++) ok = k == axis || sa.d[k] == sb.d[k];
     if (!ok) detail::fail(s, "concat of %s and %s along axis %d", detail::shape_str(sa).c_str(), detail::shape_str(sb).c_str(), axis);
     detail::need_float(gi, a.id_, s, "concat"), detail::need_float(gi, bi, s, "concat");
-    DType dt = a.dtype() == DType::Act && b.dtype() == DType::Act ? DType::Act : DType::F32;
+    DType dt = a.dtype() == DType::Type && b.dtype() == DType::Type ? DType::Type : DType::F32;
     return detail::wrap(gi, detail::mk(gi, Op::Concat, dt, detail::with_dim(sa, axis, sa.d[axis] + sb.d[axis]), a.id_, bi,
                                        detail::NONE, s, 0, 0, axis));
 }
@@ -449,15 +449,15 @@ Linear::Linear(Module* parent, const std::string& name, int in, int out, Role ro
     b = param("b", 1, out_p, Role::Vector, pad_init(bias, 1, out, 1, out_p), lr);
 }
 
-Tensor Linear::operator()(Tensor x, DType out, Site s) const {
+Tensor Linear::operator()(Tensor x, Site s) const {
     detail::GraphImpl& gi = detail::gi_of(x, s);
     Shape xs = x.shape();
     if (xs[-1] != in_dim) detail::fail(s, "%s: input %s, expected [..., %d]", path().c_str(), detail::shape_str(xs).c_str(), in_dim);
-    if (out == DType::I32 || out == DType::U8) detail::fail(s, "%s: integer output", path().c_str());
     detail::need_float(gi, x.id_, s, "linear");
     uint32_t xi = W.cols != in_dim ? detail::pad(gi, x.id_, xs.rank - 1, 0, W.cols, s) : x.id_;
     Tensor w = use(x.graph(), W, s), bb = use(x.graph(), b, s);
-    uint32_t y = detail::mk(gi, Op::Linear, out, detail::with_dim(xs, xs.rank - 1, W.rows), xi, w.id_, bb.id_, s);
+    uint32_t y = detail::mk(gi, Op::Linear, DType::Type, detail::with_dim(xs, xs.rank - 1, W.rows), xi, w.id_, detail::NONE, s);
+    y = detail::binary(gi, Op::Add, y, bb.id_, s);
     if (W.rows != out_dim) y = detail::slice(gi, y, xs.rank - 1, 0, out_dim, s);
     return detail::wrap(gi, y);
 }
@@ -479,8 +479,8 @@ Mlp::Mlp(Module* parent, const std::string& name, std::vector<int> dims, Role ou
 
 Tensor Mlp::operator()(Tensor x, Site s) const {
     for (size_t l = 0; l < gain.size(); l++)
-        x = silu(layernorm((*lin[l])(x, DType::F32, s)) * use(x.graph(), gain[l], s) + use(x.graph(), shift[l], s), s);
-    return (*lin.back())(x, DType::F32, s);
+        x = silu(layernorm((*lin[l])(x, s)) * use(x.graph(), gain[l], s) + use(x.graph(), shift[l], s), s);
+    return (*lin.back())(x, s);
 }
 
 // --------------------------------------------------- HostRun / gradcheck

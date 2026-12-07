@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Usage: ./build.sh ENV [--debug] [extra compiler flags...]
-#        ./build.sh --all [--debug] [extra compiler flags...]
+# Usage: ./build.sh ENV [--debug] [--fp32] [extra compiler flags...]
+#        ./build.sh --all [--debug] [--fp32] [extra compiler flags...]
 # Incrementally compiles src/ object files into build/obj/ and builds the
 # environment plugin build/envs/ENV.so + ./roe. Uses hipcc on ROCm, nvcc on CUDA.
 set -euo pipefail
@@ -12,30 +12,33 @@ usage() {
         [[ -f envs/$e/$e.h ]] && envs+=("$e")
     done
     cat <<EOF
-Usage: ./build.sh ENV|--all [--debug] [extra flags...] | ./build.sh --help
-Options: --all (all envs), --debug (-O0 -g), --help/-h
+Usage: ./build.sh ENV|--all [--debug] [--fp32] [extra flags...] | ./build.sh --help
+Options: --all (all envs), --debug (-O0 -g), --fp32 (fp32 Type; default: bf16), --help/-h
 Env vars: GPU_ARCH (default: native), RAYLIB_DIR, ROCM_PATH
 Environments: ${envs[*]:-(none)}
 EOF
 }
-if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-    usage
-    exit 0
-fi
-if [[ -z ${1:-} ]]; then
+opt="-O3"
+tag="rel"
+target=""
+extra=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --debug) opt="-O0 -g"; tag="dbg"; shift ;;
+        --fp32)  extra+=(-DROE_FP32); shift ;;
+        --all)
+            if [[ -z $target ]]; then target="--all"; else extra+=("$1"); fi
+            shift ;;
+        *)
+            if [[ -z $target && $1 != -* ]]; then target="$1"; else extra+=("$1"); fi
+            shift ;;
+    esac
+done
+if [[ -z $target ]]; then
     usage >&2
     exit 1
 fi
-target=$1
-shift
-opt="-O3"
-tag="rel"
-if [[ ${1:-} == --debug ]]; then
-    opt="-O0 -g"
-    tag="dbg"
-    shift
-fi
-extra=("$@")
 extra_tag=$(printf '%s' "${extra[*]:-}" | cksum | awk '{print $1}')
 objdir="build/obj/${tag}_${extra_tag}"
 mkdir -p "$objdir" build/envs

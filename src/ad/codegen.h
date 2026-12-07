@@ -12,7 +12,7 @@ namespace ad {
 namespace detail {
 
 // gemm.cuh's GemmKind values
-enum GemmOp : int { GEMM_NONE = -1, GEMM_OP_FWD = 0, GEMM_OP_DX = 1, GEMM_OP_DW = 2, GEMM_OP_FWD16 = 3 };
+enum GemmOp : int { GEMM_NONE = -1, GEMM_OP_FWD = 0, GEMM_OP_DX = 1, GEMM_OP_DW = 2 };
 
 struct Kernel {
     std::string name, body, src, about;

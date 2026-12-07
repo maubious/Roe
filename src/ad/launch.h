@@ -38,7 +38,7 @@ struct ProgramImpl {
         case Buffer::Arena: return arena + x.offset;
         case Buffer::ParamW: return cp.param_group[x.index]->dev_w + x.offset;
         case Buffer::ParamG: return cp.param_group[x.index]->dev_g + x.offset;
-        case Buffer::ParamA: return (char*)cp.param_group[x.index]->dev_wa + x.offset * kActBytes;
+        case Buffer::ParamA: return (char*)cp.param_group[x.index]->dev_wa + x.offset * kTypeBytes;
         case Buffer::Input: {
             const void* p = cp.input_dev[x.index];
             if (!feed.v.empty()) {
@@ -56,12 +56,11 @@ struct ProgramImpl {
     void run_one(size_t l, gpuStream_t st, const Feed& feed, std::vector<void*>& vals, std::vector<void*>& argp) const {
         const Kernel& k = cp.ks[l];
         if (k.gemm != GEMM_NONE) {
-            const act_t *p0 = (const act_t*)ptr(k.args[0], feed), *p1 = (const act_t*)ptr(k.args[1], feed);
+            const Type *p0 = (const Type*)ptr(k.args[0], feed), *p1 = (const Type*)ptr(k.args[1], feed);
             void* out = ptr(k.args[2], feed);
             switch (k.gemm) {
-            case GEMM_OP_FWD: gemm_fwd(lane, p0, p1, (const float*)ptr(k.args[3], feed), (float*)out, k.gB, k.gin, k.gout, st); break;
-            case GEMM_OP_FWD16: gemm_fwd16(lane, p0, p1, (const float*)ptr(k.args[3], feed), (act_t*)out, k.gB, k.gin, k.gout, st); break;
-            case GEMM_OP_DX: gemm_dx(lane, p0, p1, (float*)out, k.gB, k.gin, k.gout, k.beta, st); break;
+            case GEMM_OP_FWD: gemm_fwd(lane, p0, p1, (Type*)out, k.gB, k.gin, k.gout, st); break;
+            case GEMM_OP_DX: gemm_dx(lane, p0, p1, (Type*)out, k.gB, k.gin, k.gout, st); break;
             default: gemm_dw(lane, p0, p1, (float*)out, k.gB, k.gin, k.gout, k.beta, st); break;
             }
             return;
@@ -78,9 +77,13 @@ struct ProgramImpl {
             return;
         }
         size_t na = k.args.size();
-        vals.resize(na), argp.resize(na);
-        for (size_t a = 0; a < na; a++) vals[a] = ptr(k.args[a], feed), argp[a] = &vals[a];
-        GPU_CHECK(gpuModuleLaunchKernel(fns[l], k.grid, 1, 1, k.block, 1, 1, 0, st, argp.data(), nullptr));
+        void *svals[64], *sargp[64], **vp = svals, **ap = sargp;
+        if (na > 64) {
+            vals.resize(na), argp.resize(na);
+            vp = vals.data(), ap = argp.data();
+        }
+        for (size_t a = 0; a < na; a++) vp[a] = ptr(k.args[a], feed), ap[a] = &vp[a];
+        GPU_CHECK(gpuModuleLaunchKernel(fns[l], k.grid, 1, 1, k.block, 1, 1, 0, st, ap, nullptr));
     }
 
     void run(gpuStream_t st, const Feed& feed, bool log, const std::function<void(size_t)>& after = nullptr) const {

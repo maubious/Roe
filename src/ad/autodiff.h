@@ -156,7 +156,7 @@ inline Adjoints backward(GraphImpl& gi, uint32_t loss, const std::vector<uint32_
             GraphImpl& gi = Access::of(c.y.graph());
             if (c.wants(0)) {
                 Shape o = shp(gi, c.dy.id_);
-                d[0] = wrap(gi, mk(gi, Op::GemmDx, DType::F32, with_dim(o, o.rank - 1, shp(gi, c.x[1].id_).d[1]),
+                d[0] = wrap(gi, mk(gi, Op::GemmDx, DType::Type, with_dim(o, o.rank - 1, shp(gi, c.x[1].id_).d[1]),
                                    c.dy.id_, c.x[1].id_, NONE, c.n.site));
             }
             if (c.wants(1))

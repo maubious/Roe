@@ -92,7 +92,7 @@ struct Trainer {
     float* zero_flags;
     int seq_bits;
     float* log_stats;
-    act_t* raw_obs;
+    Type* raw_obs;
     gpuStream_t st_roll, st_learn;
     gpuEvent_t ev_roll, ev_learn, ev_snap;
     int N, T, M, epochs, fresh_mb, RC;
@@ -104,6 +104,10 @@ struct Trainer {
     uint32_t *d_keys, *h_keys;
     int graph_ready[2];
     gpuGraphExec_t graph[2];
+    unsigned char *roll_obs, *roll_mask;
+    float *roll_done, *roll_trunc;
+    int roll_warmed, roll_parity, roll_graph_ready[2];
+    gpuGraphExec_t roll_graph[2];
     pthread_t learner_thread;
     volatile int req_seq, done_seq, req_buf, req_iter, quit;
     volatile int req_sleepers, done_sleepers;
@@ -120,8 +124,10 @@ struct Trainer {
 
 static void trainer_destroy(Trainer* tr) {
     GPU_CHECK(gpuDeviceSynchronize());
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 2; i++) {
         if (tr->graph_ready[i]) gpuGraphExecDestroy(tr->graph[i]);
+        if (tr->roll_graph_ready[i]) gpuGraphExecDestroy(tr->roll_graph[i]);
+    }
     if (tr->q_ref_last && tr->q_ref_last != tr->q_ref) qprog_destroy(tr->q_ref_last);
     qprog_destroy(tr->q_ref);
     qprog_destroy(tr->q_roll);
@@ -130,7 +136,8 @@ static void trainer_destroy(Trainer* tr) {
                     (void*)tr->ep_step, (void*)tr->mb.obs, (void*)tr->mb.mask, (void*)tr->mb.expl, (void*)tr->mb.act,
                     (void*)tr->mb.ret, (void*)tr->mb.done, (void*)tr->mb.trunc,
                     (void*)tr->mb.env, (void*)tr->h_roll, (void*)tr->h_carry, (void*)tr->h_next, (void*)tr->h_ref,
-                    (void*)tr->zero_flags})
+                    (void*)tr->zero_flags, (void*)tr->roll_obs, (void*)tr->roll_mask,
+                    (void*)tr->roll_done, (void*)tr->roll_trunc})
         if (p) GPU_CHECK(gpuFree(p));
     if (tr->h_lr) gpuFreeHost(tr->h_lr);
     if (tr->h_keys) gpuFreeHost(tr->h_keys);
@@ -175,18 +182,45 @@ static void rollout_step(Trainer* tr, Rollout* r, int t, int store_prev) {
     long slot = (long)t * N;
     unsigned char* obs = r->obs + slot * m->obs_row_bytes;
     if (tr->normalize_obs) {
-        tr_h2d(tr->raw_obs, pv->obs_act, sizeof(act_t) * (long)N * D, st);
-        obsnorm_apply(&tr->norm, 1, tr->obs_clip, tr->raw_obs, (act_t*)obs, N, 1, st);
+        tr_h2d(tr->raw_obs, pv->obs_act, sizeof(Type) * (long)N * D, st);
+        obsnorm_apply(&tr->norm, 1, tr->obs_clip, tr->raw_obs, (Type*)obs, N, 1, st);
     } else {
         tr_h2d(obs, pv->obs_act, (size_t)N * m->obs_row_bytes, st);
     }
     unsigned char* mask = m->mask_bytes > 0 ? r->mask + slot * m->mask_bytes : NULL;
     if (mask) tr_h2d(mask, pv->mask, (size_t)N * m->mask_bytes, st);
-    qprog_run(tr->q_roll, obs, st, rd ? rd : tr->zero_flags, rt ? rt : tr->zero_flags, tr->h_roll, tr->h_next, mask);
+    if (tr->use_graph && tr->roll_warmed) {
+        tr_d2d(tr->roll_obs, obs, (size_t)N * m->obs_row_bytes, st);
+        if (tr->roll_mask) tr_d2d(tr->roll_mask, mask, (size_t)N * m->mask_bytes, st);
+        if (m->gru) {
+            tr_d2d(tr->roll_done, rd ? rd : tr->zero_flags, sizeof(float) * N, st);
+            tr_d2d(tr->roll_trunc, rt ? rt : tr->zero_flags, sizeof(float) * N, st);
+        }
+        int gp = m->gru ? tr->roll_parity : 0;
+        if (!tr->roll_graph_ready[gp]) {
+            GPU_CHECK(gpuStreamSynchronize(st));
+            gpuGraph_t g;
+            GPU_CHECK(gpuStreamBeginCapture(st));
+            qprog_run(tr->q_roll, tr->roll_obs, st, tr->roll_done, tr->roll_trunc, tr->h_roll, tr->h_next,
+                      tr->roll_mask);
+            GPU_CHECK(gpuStreamEndCapture(st, &g));
+            GPU_CHECK(gpuGraphInstantiate(&tr->roll_graph[gp], g));
+            GPU_CHECK(gpuGraphDestroy(g));
+            tr->roll_graph_ready[gp] = 1;
+        }
+        GPU_CHECK(gpuGraphLaunch(tr->roll_graph[gp], st));
+    } else {
+        qprog_run(tr->q_roll, obs, st, rd ? rd : tr->zero_flags, rt ? rt : tr->zero_flags, tr->h_roll, tr->h_next,
+                  mask);
+        tr->roll_warmed = 1;
+    }
     ExploreParams ep = explorer_params(&tr->explore, tr->seed, tr->step_counter, pv->dones, pv->truncs, tr->ep_step);
     m->snap_pm->decoder->act(&tr->q_roll->prog, mask, N, &ep, r->act + slot * m->action_dim, pv->actions,
                              r->expl + slot, r->mu + slot, st);
-    if (m->gru) std::swap(tr->h_roll, tr->h_next);
+    if (m->gru) {
+        std::swap(tr->h_roll, tr->h_next);
+        tr->roll_parity ^= 1;
+    }
     GPU_CHECK(gpuEventRecord(tr->ev_roll, st));
     GPU_CHECK(gpuEventSynchronize(tr->ev_roll));
     vec_step(&pv->vec);
@@ -489,7 +523,7 @@ static int trainer_init(Trainer* tr, const EnvPlugin* ep, Config* c) {
         tr->RC = N * (REFRESH_ROWS >= N ? REFRESH_ROWS / N : 1);
         while (((long)T * N) % tr->RC) tr->RC -= N;
     }
-    if (!m->obs_raw) GPU_CHECK(gpuMalloc(&tr->raw_obs, sizeof(act_t) * (long)N * m->D));
+    if (!m->obs_raw) GPU_CHECK(gpuMalloc(&tr->raw_obs, sizeof(Type) * (long)N * m->D));
     GPU_CHECK(gpuHostAlloc((void**)&tr->h_lr, sizeof(float)));
     int nkeys = tr->epochs + tr->replay_epochs;
     GPU_CHECK(gpuMalloc(&tr->d_keys, sizeof(uint32_t) * nkeys));
@@ -517,6 +551,14 @@ static int trainer_init(Trainer* tr, const EnvPlugin* ep, Config* c) {
 
     using Seq = ad::Graph::SeqLayout;
     tr->q_roll = qprog_create(m, *m->snap_pm, m->snap_bn_run, N, N, gemm_lane(LANE_ROLL), tr->st_roll, Seq::Step);
+    if (tr->use_graph) {
+        GPU_CHECK(gpuMalloc(&tr->roll_obs, (size_t)N * m->obs_row_bytes));
+        if (m->mask_bytes > 0 && tr->q_roll->mask.g_) GPU_CHECK(gpuMalloc(&tr->roll_mask, (size_t)N * m->mask_bytes));
+        if (m->gru) {
+            tr_alloc_zero((void**)&tr->roll_done, sizeof(float) * N);
+            tr_alloc_zero((void**)&tr->roll_trunc, sizeof(float) * N);
+        }
+    }
     tr->q_ref = qprog_create(m, *m->pm, m->bn_run, tr->RC, N, gemm_lane(LANE_LEARN), tr->st_learn, Seq::Slots);
     tr->q_ref_last = tr->RC == N ? tr->q_ref
                                  : qprog_create(m, *m->pm, m->bn_run, N, N, gemm_lane(LANE_LEARN), tr->st_learn, Seq::Slots);
@@ -623,8 +665,8 @@ int run_train(const EnvPlugin* ep, Config* c) {
               tr.learner->prog.arena_bytes());
 
     if (tr.normalize_obs && !loaded) {
-        tr_h2d(tr.raw_obs, tr.pv.obs_act, sizeof(act_t) * (long)tr.N * m->D, tr.st_roll);
-        obsnorm_apply(&tr.norm, 1, tr.obs_clip, tr.raw_obs, (act_t*)tr.ro[0].obs, tr.N, 1, tr.st_roll);
+        tr_h2d(tr.raw_obs, tr.pv.obs_act, sizeof(Type) * (long)tr.N * m->D, tr.st_roll);
+        obsnorm_apply(&tr.norm, 1, tr.obs_clip, tr.raw_obs, (Type*)tr.ro[0].obs, tr.N, 1, tr.st_roll);
         obsnorm_merge(&tr.norm, tr.obs_var_eps, tr.st_roll);
     }
     rollout_step(&tr, &tr.ro[0], 0, 0);

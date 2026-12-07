@@ -23,7 +23,7 @@ struct ShrinkPerturb;
 
 struct NmMat {
     float *w, *g, *m, *v;
-    act_t* wa;
+    Type* wa;
     const float* sumsq;
     const float* lr;
     long xoff, hxoff, aoff, roff;

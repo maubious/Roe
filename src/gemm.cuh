@@ -7,25 +7,25 @@
 #include "gpu.h"
 
 #ifdef ROE_FP32
-typedef float act_t;
-#define LT_ACT LT_R_32F
-__host__ __device__ __forceinline__ float act2f(act_t x) { return x; }
-__host__ __device__ __forceinline__ act_t f2act(float x) { return x; }
+typedef float Type;
+#define LT_TYPE LT_R_32F
+__host__ __device__ __forceinline__ float type2f(Type x) { return x; }
+__host__ __device__ __forceinline__ Type f2type(float x) { return x; }
 #else
-typedef uint16_t act_t;
-#define LT_ACT LT_R_16BF
-__host__ __device__ __forceinline__ float act2f(act_t x) {
+typedef uint16_t Type;
+#define LT_TYPE LT_R_16BF
+__host__ __device__ __forceinline__ float type2f(Type x) {
     uint32_t u = (uint32_t)x << 16;
     float f;
     memcpy(&f, &u, 4);
     return f;
 }
-__host__ __device__ __forceinline__ act_t f2act(float f) {
+__host__ __device__ __forceinline__ Type f2type(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (act_t)((u >> 16) | 0x40);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (Type)((u >> 16) | 0x40);
     u += 0x7fffu + ((u >> 16) & 1u);
-    return (act_t)(u >> 16);
+    return (Type)(u >> 16);
 }
 #endif
 
@@ -33,7 +33,7 @@ __host__ __device__ __forceinline__ act_t f2act(float f) {
 #define ROE_HAS_WMMA 1
 #endif
 
-enum GemmKind { GEMM_FWD = 0, GEMM_DX = 1, GEMM_DW = 2, GEMM_FWD16 = 3 };
+enum GemmKind { GEMM_FWD = 0, GEMM_DX = 1, GEMM_DW = 2 };
 
 #define GEMM_MAX_PLANS 1024
 #define GEMM_MAX_ALGOS 16
@@ -60,18 +60,14 @@ struct GemmPlan {
 void gemm_init();
 GemmLane* gemm_lane(int lane);
 const char* gemm_device_name();
-GemmPlan* gemm_plan(GemmLane* lane, int kind, int B, int in, int out, const act_t* p0, const act_t* p1);
-void gemm_fwd(GemmLane* lane, const act_t* X, const act_t* W, const float* bias, float* Y, int B, int in, int out,
-              gpuStream_t st);
-void gemm_fwd16(GemmLane* lane, const act_t* X, const act_t* W, const float* bias, act_t* Y, int B, int in, int out,
-                gpuStream_t st);
-void gemm_dx(GemmLane* lane, const act_t* dY, const act_t* W, float* dX, int B, int in, int out, float beta,
+GemmPlan* gemm_plan(GemmLane* lane, int kind, int B, int in, int out, const Type* p0, const Type* p1);
+void gemm_fwd(GemmLane* lane, const Type* X, const Type* W, Type* Y, int B, int in, int out, gpuStream_t st);
+void gemm_dx(GemmLane* lane, const Type* dY, const Type* W, Type* dX, int B, int in, int out, gpuStream_t st);
+void gemm_dw(GemmLane* lane, const Type* dY, const Type* X, float* dW, int B, int in, int out, float beta,
              gpuStream_t st);
-void gemm_dw(GemmLane* lane, const act_t* dY, const act_t* X, float* dW, int B, int in, int out, float beta,
-             gpuStream_t st);
-void gemm_generic(int kind, int B, int in, int out, int S, const act_t* p0, const act_t* p1, float* C, float beta,
-                  gpuStream_t st, const float* bias = NULL);
+void gemm_generic(int kind, int B, int in, int out, int S, const Type* p0, const Type* p1, float* C, float beta,
+                  gpuStream_t st);
 #ifdef ROE_HAS_WMMA
-void gemm_wmma_f32(int kind, int B, int in, int out, int S, const act_t* p0, const act_t* p1, float* C, float beta,
-                   gpuStream_t st, const float* bias = NULL);
+void gemm_wmma_f32(int kind, int B, int in, int out, int S, const Type* p0, const Type* p1, float* C, float beta,
+                   gpuStream_t st);
 #endif

@@ -24,9 +24,9 @@ constexpr int kMaxCaches = 6;
 constexpr int kCacheRegs = 16;
 constexpr int kCacheRegBudget = 30;
 #ifdef ROE_FP32
-constexpr int kActBytes = 4;
+constexpr int kTypeBytes = 4;
 #else
-constexpr int kActBytes = 2;
+constexpr int kTypeBytes = 2;
 #endif
 
 // A materialized value. Arena buffers get an offset and a liveness interval
@@ -43,7 +43,7 @@ struct Buffer {
     int terms = 0;
     long offset = -1;
     int first = -1, last = -1;
-    long bytes() const { return elems * (dt == DType::U8 ? 1 : dt == DType::Act ? kActBytes : 4); }
+    long bytes() const { return elems * (dt == DType::U8 ? 1 : dt == DType::Type ? kTypeBytes : 4); }
 };
 
 struct LowerOpts {

@@ -1,5 +1,5 @@
 // wmma.cuh — matrix-core GEMM for RDNA3 (gfx11, wave32, bf16 operands).
-// C[m,n] = beta*C + bias[n] + sum_k A(m,k) B(k,n), fp32 accumulate.
+// C[m,n] = beta*C + sum_k A(m,k) B(k,n), fp32 accumulate.
 // Operand layout of v_wmma_f32_16x16x16_bf16 (wave32):
 //   A: lane l holds row l%16, k = 0..15     B: lane l holds column l%16, k = 0..15
 //   D: element i of lane l is (row 2i + l/16, column l%16)
@@ -59,8 +59,7 @@ template <typename TC>
 __global__ __launch_bounds__(128) void k_gemm_wmma(const uint16_t* A, long sam, long sak,
                                                    const uint16_t* Bm, long sbk, long sbn, TC* C,
                                                    long ldc, long slice_stride, int M, int N,
-                                                   int K, int k_per_slice, float beta,
-                                                   const float* bias) {
+                                                   int K, int k_per_slice, float beta) {
     __shared__ __attribute__((aligned(16))) uint16_t As[WM_BM][WM_LD];
     __shared__ __attribute__((aligned(16))) uint16_t Bs[WM_BN][WM_LD];  // [n][k]
     int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
@@ -97,13 +96,13 @@ __global__ __launch_bounds__(128) void k_gemm_wmma(const uint16_t* A, long sam, 
         for (int j = 0; j < 2; j++) {
             int gn = n0 + wn + j * 16 + lane % 16;
             if (gn >= N) continue;
-            float bn = bias ? bias[gn] : 0.0f;
             for (int e = 0; e < 8; e++) {
                 int gm = m0 + wm + i * 16 + 2 * e + lane / 16;
                 if (gm >= M) continue;
                 long o = (long)gm * ldc + gn;
-                float v = acc[i][j][e] + bn;
-                Cz[o] = beta == 0.0f ? v : beta * Cz[o] + v;
+                float v = acc[i][j][e];
+                if constexpr (sizeof(TC) == 2) Cz[o] = f2type(v);
+                else Cz[o] = beta == 0.0f ? v : beta * Cz[o] + v;
             }
         }
 }
@@ -143,8 +142,7 @@ template <typename TC, bool AKC, bool BKC>
 __global__ __launch_bounds__(128) void k_gemm_wmma2(const uint16_t* A, long sam, long sak,
                                                     const uint16_t* Bm, long sbk, long sbn, TC* C,
                                                     long ldc, long slice_stride, int M, int N,
-                                                    int K, int k_per_slice, float beta,
-                                                    const float* bias) {
+                                                    int K, int k_per_slice, float beta) {
     __shared__ __attribute__((aligned(16))) uint16_t As[2][WM_BM][WM_LD];
     __shared__ __attribute__((aligned(16))) uint16_t Bs[2][WM_BN][WM_LD];
     int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
@@ -196,13 +194,13 @@ __global__ __launch_bounds__(128) void k_gemm_wmma2(const uint16_t* A, long sam,
         for (int j = 0; j < 2; j++) {
             int gn = n0 + wn + j * 16 + lane % 16;
             if (gn >= N) continue;
-            float bn = bias ? bias[gn] : 0.0f;
             for (int e = 0; e < 8; e++) {
                 int gm = m0 + wm + i * 16 + 2 * e + lane / 16;
                 if (gm >= M) continue;
                 long o = (long)gm * ldc + gn;
-                float v = acc[i][j][e] + bn;
-                Cz[o] = beta == 0.0f ? v : beta * Cz[o] + v;
+                float v = acc[i][j][e];
+                if constexpr (sizeof(TC) == 2) Cz[o] = f2type(v);
+                else Cz[o] = beta == 0.0f ? v : beta * Cz[o] + v;
             }
         }
 }
@@ -212,42 +210,44 @@ static inline bool wm_vec_ok(const void* p, long contig_extent, long other_strid
 }
 
 template <typename TC>
-static void gemm_wmma(int kind, int B, int in, int out, int S, const act_t* p0, const act_t* p1,
-                      TC* C, float beta, gpuStream_t st, const float* bias = NULL) {
+static void gemm_wmma(int kind, int B, int in, int out, int S, const Type* p0, const Type* p1,
+                      TC* C, float beta, gpuStream_t st) {
     dim3 blk(128);
     const uint16_t* a0 = (const uint16_t*)p0;
     const uint16_t* a1 = (const uint16_t*)p1;
-    if (kind == GEMM_FWD && wm_vec_ok(a0, in, in) && wm_vec_ok(a1, in, in)) {
+    bool is_fwd = kind == GEMM_FWD;
+    bool is_dx = kind == GEMM_DX;
+    if (is_fwd && wm_vec_ok(a0, in, in) && wm_vec_ok(a1, in, in)) {
         dim3 g((B + WM_BM - 1) / WM_BM, (out + WM_BN - 1) / WM_BN, 1);
         k_gemm_wmma2<TC, true, true><<<g, blk, 0, st>>>(a0, in, 1, a1, 1, in, C, out, 0, B,
-                                                        out, in, in, beta, bias);
+                                                        out, in, in, beta);
         return;
     }
-    if (kind == GEMM_DX && wm_vec_ok(a0, out, out) && wm_vec_ok(a1, in, in)) {
+    if (is_dx && wm_vec_ok(a0, out, out) && wm_vec_ok(a1, in, in)) {
         dim3 g((B + WM_BM - 1) / WM_BM, (in + WM_BN - 1) / WM_BN, 1);
         k_gemm_wmma2<TC, true, false><<<g, blk, 0, st>>>(a0, out, 1, a1, in, 1, C, in, 0, B,
-                                                         in, out, out, beta, NULL);
+                                                         in, out, out, beta);
         return;
     }
-    if (kind == GEMM_DW && wm_vec_ok(a0, out, out) && wm_vec_ok(a1, in, in)) {
+    if (!is_fwd && !is_dx && wm_vec_ok(a0, out, out) && wm_vec_ok(a1, in, in)) {
         int kps = (B + S - 1) / S;
         dim3 g((out + WM_BM - 1) / WM_BM, (in + WM_BN - 1) / WM_BN, S);
         k_gemm_wmma2<TC, false, false><<<g, blk, 0, st>>>(a0, 1, out, a1, in, 1, C, in,
                                                           (long)in * out, out, in, B, kps,
-                                                          S > 1 ? 0.0f : beta, NULL);
+                                                          S > 1 ? 0.0f : beta);
         return;
     }
-    if (kind == GEMM_FWD) {  // Y[B,out] = X[B,in] W[out,in]^T
+    if (is_fwd) {  // Y[B,out] = X[B,in] W[out,in]^T
         dim3 g((B + WM_BM - 1) / WM_BM, (out + WM_BN - 1) / WM_BN, 1);
-        k_gemm_wmma<<<g, blk, 0, st>>>(a0, in, 1, a1, 1, in, C, out, 0, B, out, in, in, beta, bias);
-    } else if (kind == GEMM_DX) {  // dX[B,in] = dY[B,out] W[out,in]
+        k_gemm_wmma<<<g, blk, 0, st>>>(a0, in, 1, a1, 1, in, C, out, 0, B, out, in, in, beta);
+    } else if (is_dx) {  // dX[B,in] = dY[B,out] W[out,in]
         dim3 g((B + WM_BM - 1) / WM_BM, (in + WM_BN - 1) / WM_BN, 1);
-        k_gemm_wmma<<<g, blk, 0, st>>>(a0, out, 1, a1, in, 1, C, in, 0, B, in, out, out, beta, NULL);
+        k_gemm_wmma<<<g, blk, 0, st>>>(a0, out, 1, a1, in, 1, C, in, 0, B, in, out, out, beta);
     } else {  // dW[out,in] = dY[B,out]^T X[B,in]; S slices of the batch -> partials
         int kps = (B + S - 1) / S;  // exactly S slices (empty ones write zeros)
         dim3 g((out + WM_BM - 1) / WM_BM, (in + WM_BN - 1) / WM_BN, S);
         k_gemm_wmma<<<g, blk, 0, st>>>(a0, 1, out, a1, in, 1, C, in, (long)in * out, out, in, B,
-                                       kps, S > 1 ? 0.0f : beta, NULL);
+                                       kps, S > 1 ? 0.0f : beta);
     }
 }
 #endif

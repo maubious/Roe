@@ -1,5 +1,5 @@
 // host.h — double-precision host interpreter, HostRun and gradcheck.
-// Mirror rounds where the GPU stores act_t (act inputs/outputs and GEMM operands).
+// Mirror rounds where the GPU stores Type (Type inputs/outputs and GEMM operands).
 #pragma once
 
 #include <cassert>
@@ -10,7 +10,7 @@
 namespace ad {
 namespace detail {
 
-inline double bf16_round(double v) {  // f2act then act2f (round to nearest even)
+inline double bf16_round(double v) {  // f2type then type2f (round to nearest even)
     float f = (float)v;
     uint32_t u;
     memcpy(&u, &f, 4);
@@ -132,7 +132,7 @@ struct HostEval {
                     if (n.dt == DType::I32 && x != std::floor(x)) fail(n.site, "input %s: non-integer i32 value", name.c_str());
                     if (n.dt == DType::U8 && (x != std::floor(x) || x < 0.0 || x > 255.0))
                         fail(n.site, "input %s: u8 value outside [0, 255]", name.c_str());
-                    if (n.dt == DType::Act) x = rd(x);
+                    if (n.dt == DType::Type) x = rd(x);
                 }
             } else if (n.op == Op::Param) {
                 const Param& p = gi.params[n.i[0]];
@@ -184,7 +184,7 @@ struct HostEval {
         } else {
             eval_other(n, o, out);
         }
-        if (casts == Casts::Mirror && n.dt == DType::Act)
+        if (casts == Casts::Mirror && n.dt == DType::Type)
             for (double& x : out) x = bf16_round(x);
     }
 
@@ -340,11 +340,10 @@ struct HostEval {
             std::vector<double> xr, Wr;
             const std::vector<double>& x = round_if(in(0), xr);
             const std::vector<double>& W = round_if(in(1), Wr);
-            const std::vector<double>& b = in(2);
             long I = ins(0)[-1], O = o[-1], R = o.numel() / O;
             for (long r = 0; r < R; r++)
                 for (long j = 0; j < O; j++) {
-                    double s = b[j];
+                    double s = 0.0;
                     for (long i = 0; i < I; i++) s += W[j * I + i] * x[r * I + i];
                     out[r * O + j] = s;
                 }

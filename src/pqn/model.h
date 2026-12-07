@@ -48,7 +48,7 @@ struct EncOut {
 struct Encoder : ad::Module {
     using ad::Module::Module;
     virtual int out_dim() const = 0;
-    virtual ad::DType input_dtype() const { return ad::DType::Act; }
+    virtual ad::DType input_dtype() const { return ad::DType::Type; }
     virtual EncOut encode(ad::Tensor obs) const = 0;
 };
 
@@ -246,7 +246,7 @@ struct MinGruTrunk : Trunk {
         ad::Graph& g = x.graph();
         x = rmsnorm(x);
         for (size_t l = 0; l < in.size(); l++) {
-            ad::Tensor gco = (*in[l])(x, ad::DType::F32);
+            ad::Tensor gco = (*in[l])(x);
             ad::Tensor gl = affine_ln(g, slice(gco, -1, 0, Ds), gain[l], shift[l]);
             ad::Tensor a = sigmoid(-gl), gate = sigmoid(gl);
             ad::Tensor b = sqrt(gate * (2.0 - gate) + 1e-8) * silu(slice(gco, -1, Ds, 2 * Ds));

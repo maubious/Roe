@@ -38,9 +38,9 @@ __device__ __forceinline__ float grad_clip_scale(float sumsq, float max_norm) {
     return (max_norm > 0.0f && norm > max_norm) ? max_norm / (norm + 1e-6f) : 1.0f;
 }
 
-__global__ void k_to_act(const float* x, act_t* y, long n) {
+__global__ void k_to_type(const float* x, Type* y, long n) {
     long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = f2act(x[i]);
+    if (i < n) y[i] = f2type(x[i]);
 }
 
 __global__ void k_sumsq_part(const float* g, long n, float* part, int* step) {
@@ -65,7 +65,7 @@ __device__ __forceinline__ float shrink_perturb(const ShrinkPerturb& sp, float a
     return r;
 }
 
-__global__ void k_adam(float* w, act_t* wa, const float* g, float* m, float* v, long n,
+__global__ void k_adam(float* w, Type* wa, const float* g, float* m, float* v, long n,
                        const float* sumsq_part, const float* lr_ptr, const int* step, float beta1,
                        float beta2, float eps, float max_norm,
                        const unsigned char* mask, float wd, float out_mult, ShrinkPerturb sp) {
@@ -94,7 +94,7 @@ __global__ void k_adam(float* w, act_t* wa, const float* g, float* m, float* v, 
     float wi = w[i] - lr * (u + (u * w[i] > 0.0f ? wd * w[i] : 0.0f));
     if (sp.beta != 0.0f) wi = shrink_perturb(sp, wi, (uint32_t)s_t, i);
     w[i] = wi;
-    wa[i] = f2act(wi);
+    wa[i] = f2type(wi);
 }
 
 // ------------------------------------------------------------ NorMuon kernels
@@ -178,7 +178,7 @@ __global__ void k_nm_apply(const ns_t* O, const NmMat* mats, const float* rowsq,
         float wi = w - lr * (u + (u * w > 0.0f ? wd * w : 0.0f));
         if (mt.sp.beta != 0.0f) wi = shrink_perturb(mt.sp, wi, t, mt.sp_off + i);
         mt.w[i] = wi;
-        mt.wa[i] = f2act(wi);
+        mt.wa[i] = f2type(wi);
     }
 }
 
@@ -751,7 +751,7 @@ void net_alloc(Net* n, long count) {
     n->out_mult = 1.0f;
     n->ps.n = count;
     GPU_CHECK(gpuMalloc(&n->ps.w, sizeof(float) * count));
-    GPU_CHECK(gpuMalloc(&n->ps.wa, sizeof(act_t) * count));
+    GPU_CHECK(gpuMalloc(&n->ps.wa, sizeof(Type) * count));
     gpu_alloc_zero((void**)&n->ps.g, sizeof(float) * count);
     gpu_alloc_zero((void**)&n->ps.m, sizeof(float) * count);
     gpu_alloc_zero((void**)&n->ps.v, sizeof(float) * count);
@@ -770,7 +770,7 @@ void net_free(Net* n) {
 }
 
 void net_sync_shadow(Net* n) {
-    k_to_act<<<nn_grid(n->ps.n), NN_BLOCK>>>(n->ps.w, n->ps.wa, n->ps.n);
+    k_to_type<<<nn_grid(n->ps.n), NN_BLOCK>>>(n->ps.w, n->ps.wa, n->ps.n);
     GPU_CHECK(gpuDeviceSynchronize());
 }
 

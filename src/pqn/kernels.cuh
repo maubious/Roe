@@ -43,7 +43,7 @@ __device__ __forceinline__ void obs_lane_sum(float sh_s[NORM_LANES][128], float 
 }
 
 template <typename Raw>
-__global__ void k_obs_normalize(const Raw* raw, act_t* out, const float* shift, const float* scale, float clip,
+__global__ void k_obs_normalize(const Raw* raw, Type* out, const float* shift, const float* scale, float clip,
                                 int rows, int D, float* bsum, float* bsumsq, float* bcount, float* part,
                                 unsigned* done) {
     __shared__ float sh_s[NORM_LANES][128], sh_ss[NORM_LANES][128];
@@ -57,12 +57,12 @@ __global__ void k_obs_normalize(const Raw* raw, act_t* out, const float* shift, 
     for (int r = r0 + ty; r < r1 && d < D; r += NORM_LANES) {
         Raw rx = raw[(long)r * D + d];
         float x;
-        if constexpr (sizeof(Raw) == 2) x = act2f(rx);
+        if constexpr (sizeof(Raw) == 2) x = type2f(rx);
         else x = (float)rx;
         s += x;
         ss += x * x;
         float y = (x - mu) * sc;
-        out[(long)r * D + d] = f2act(fminf(fmaxf(y, -clip), clip));
+        out[(long)r * D + d] = f2type(fminf(fmaxf(y, -clip), clip));
     }
     if (!bsum) return;
     long nb = gridDim.x;
@@ -93,7 +93,7 @@ __global__ void k_obs_normalize(const Raw* raw, act_t* out, const float* shift, 
 }
 
 template <typename Raw>
-static inline void obs_normalize(const Raw* raw, act_t* out, const float* shift, const float* scale, float clip,
+static inline void obs_normalize(const Raw* raw, Type* out, const float* shift, const float* scale, float clip,
                                  int rows, int D, float* bsum, float* bsumsq, float* bcount, float* part,
                                  unsigned* done, gpuStream_t st) {
     dim3 grid(obs_norm_blocks(rows), (D + 127) / 128);
@@ -108,15 +108,15 @@ void obsnorm_free(ObsNorm* n);
 void obsnorm_merge(ObsNorm* n, float var_eps, gpuStream_t st);
 
 template <typename Raw>
-inline void obsnorm_apply(ObsNorm* n, int enabled, float clip, const Raw* raw, act_t* out, int rows, int accumulate,
+inline void obsnorm_apply(ObsNorm* n, int enabled, float clip, const Raw* raw, Type* out, int rows, int accumulate,
                           gpuStream_t st) {
     int D = n->D;
     if (!enabled) {
-        if constexpr (sizeof(Raw) == sizeof(act_t)) {
+        if constexpr (sizeof(Raw) == sizeof(Type)) {
             if ((const void*)raw != (const void*)out)
-                GPU_CHECK(gpuMemcpyAsync(out, raw, sizeof(act_t) * (long)rows * D, gpuMemcpyDeviceToDevice, st));
+                GPU_CHECK(gpuMemcpyAsync(out, raw, sizeof(Type) * (long)rows * D, gpuMemcpyDeviceToDevice, st));
         } else {
-            k_to_act<<<nn_grid((long)rows * D), NN_BLOCK, 0, st>>>(raw, out, (long)rows * D);
+            k_to_type<<<nn_grid((long)rows * D), NN_BLOCK, 0, st>>>(raw, out, (long)rows * D);
         }
         return;
     }

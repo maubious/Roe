@@ -85,7 +85,7 @@ static inline double episode_log_score(const EpisodeLog* l) {
 typedef struct EnvPlugin {
     const char* name;
     int obs_size;
-    int obs_raw;             // 0 = float32 obs (packed to act_t), 1 = raw uint8_t bytes (ENV_OBS_RAW)
+    int obs_raw;             // 0 = float32 obs (packed to Type), 1 = raw uint8_t bytes (ENV_OBS_RAW)
     int num_actions;         // total flat actions: sum(action_sizes) when action_sizes != NULL
     int action_dim;          // ints per step: 1 (default), len(ENV_ACTION_SIZES), or ENV_ACTION_DIM
     const int* action_sizes; // length action_dim for flat/multi-discrete envs (NULL for custom decoders)

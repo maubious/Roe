@@ -11,14 +11,12 @@
 #include "cache.h"
 #include "gemm.cuh"
 
-static inline bool gemm_is_fwd(int kind) { return kind == GEMM_FWD || kind == GEMM_FWD16; }
-
 struct GemmCtx {
     GemmLane lanes[GEMM_LANES];
     long partial_cap;
     float* tune_out;
     long tune_cap;
-    act_t* tune_ops;
+    Type* tune_ops;
     long tune_ops_cap;
     GemmPlan plans[GEMM_MAX_PLANS];
     int nplans;
@@ -48,9 +46,10 @@ __global__ void k_reduce_partials(const float* P, float* out, long n, int S, flo
 #define GG_TM 64
 #define GG_TN 64
 #define GG_TK 16
-__global__ void k_gemm_generic(const act_t* A, long sam, long sak, const act_t* Bm, long sbk,
-                               long sbn, float* C, long ldc, long slice_stride, int M, int N, int K,
-                               int k_per_slice, float beta, const float* bias) {
+template <typename TC>
+__global__ void k_gemm_generic(const Type* A, long sam, long sak, const Type* Bm, long sbk,
+                               long sbn, TC* C, long ldc, long slice_stride, int M, int N, int K,
+                               int k_per_slice, float beta) {
     __shared__ float As[GG_TK][GG_TM + 1];
     __shared__ float Bs[GG_TK][GG_TN + 1];
     int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
@@ -61,12 +60,12 @@ __global__ void k_gemm_generic(const act_t* A, long sam, long sak, const act_t* 
         for (int i = threadIdx.x; i < GG_TK * GG_TM; i += blockDim.x) {
             int kk = i / GG_TM, mm = i % GG_TM;
             int gm = m0 + mm, gk = k0 + kk;
-            As[kk][mm] = (gm < M && gk < ke) ? act2f(A[gm * sam + gk * sak]) : 0.0f;
+            As[kk][mm] = (gm < M && gk < ke) ? type2f(A[gm * sam + gk * sak]) : 0.0f;
         }
         for (int i = threadIdx.x; i < GG_TK * GG_TN; i += blockDim.x) {
             int kk = i / GG_TN, nn = i % GG_TN;
             int gn = n0 + nn, gk = k0 + kk;
-            Bs[kk][nn] = (gn < N && gk < ke) ? act2f(Bm[gk * sbk + gn * sbn]) : 0.0f;
+            Bs[kk][nn] = (gn < N && gk < ke) ? type2f(Bm[gk * sbk + gn * sbn]) : 0.0f;
         }
         __syncthreads();
         for (int kk = 0; kk < GG_TK; kk++) {
@@ -78,53 +77,61 @@ __global__ void k_gemm_generic(const act_t* A, long sam, long sak, const act_t* 
         }
         __syncthreads();
     }
-    float* Cz = C + blockIdx.z * slice_stride;
+    TC* Cz = C + blockIdx.z * slice_stride;
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) {
             int gm = m0 + ty + 16 * i, gn = n0 + tx + 16 * j;
             if (gm < M && gn < N) {
                 long o = (long)gm * ldc + gn;
-                float v = acc[i][j] + (bias ? bias[gn] : 0.0f);
-                Cz[o] = beta == 0.0f ? v : beta * Cz[o] + v;
+                float v = acc[i][j];
+                if constexpr (sizeof(TC) == 2) Cz[o] = f2type(v);
+                else Cz[o] = beta == 0.0f ? v : beta * Cz[o] + v;
             }
         }
 }
 
-void gemm_generic(int kind, int B, int in, int out, int S, const act_t* p0, const act_t* p1, float* C, float beta,
-                  gpuStream_t st, const float* bias) {
+template <typename TC>
+static void gemm_generic_t(int kind, int B, int in, int out, int S, const Type* p0, const Type* p1, TC* C,
+                           float beta, gpuStream_t st) {
     dim3 blk(256);
     if (kind == GEMM_FWD) {
         dim3 g((B + GG_TM - 1) / GG_TM, (out + GG_TN - 1) / GG_TN, 1);
-        k_gemm_generic<<<g, blk, 0, st>>>(p0, in, 1, p1, 1, in, C, out, 0, B, out, in, in, beta, bias);
+        k_gemm_generic<TC><<<g, blk, 0, st>>>(p0, in, 1, p1, 1, in, C, out, 0, B, out, in, in, beta);
     } else if (kind == GEMM_DX) {
         dim3 g((B + GG_TM - 1) / GG_TM, (in + GG_TN - 1) / GG_TN, 1);
-        k_gemm_generic<<<g, blk, 0, st>>>(p0, out, 1, p1, in, 1, C, in, 0, B, in, out, out, beta, NULL);
+        k_gemm_generic<TC><<<g, blk, 0, st>>>(p0, out, 1, p1, in, 1, C, in, 0, B, in, out, out, beta);
     } else {
         int kps = (B + S - 1) / S;
         dim3 g((out + GG_TM - 1) / GG_TM, (in + GG_TN - 1) / GG_TN, S);
-        k_gemm_generic<<<g, blk, 0, st>>>(p0, 1, out, p1, in, 1, C, in, (long)in * out, out, in, B, kps,
-                                          S > 1 ? 0.0f : beta, NULL);
+        k_gemm_generic<TC><<<g, blk, 0, st>>>(p0, 1, out, p1, in, 1, C, in, (long)in * out, out, in, B, kps,
+                                              S > 1 ? 0.0f : beta);
     }
+}
+
+void gemm_generic(int kind, int B, int in, int out, int S, const Type* p0, const Type* p1, float* C, float beta,
+                  gpuStream_t st) {
+    gemm_generic_t<float>(kind, B, in, out, S, p0, p1, C, beta, st);
 }
 
 #include "wmma.cuh"
 
 #ifdef ROE_HAS_WMMA
-void gemm_wmma_f32(int kind, int B, int in, int out, int S, const act_t* p0, const act_t* p1, float* C, float beta,
-                   gpuStream_t st, const float* bias) {
-    gemm_wmma(kind, B, in, out, S, p0, p1, C, beta, st, bias);
+void gemm_wmma_f32(int kind, int B, int in, int out, int S, const Type* p0, const Type* p1, float* C, float beta,
+                   gpuStream_t st) {
+    gemm_wmma(kind, B, in, out, S, p0, p1, C, beta, st);
 }
 #endif
 
-static void gemm_custom(const GemmPlan* pl, int S, const act_t* p0, const act_t* p1, float* C, float beta,
-                        gpuStream_t st, const float* bias = NULL) {
+template <typename TC>
+static void gemm_custom(const GemmPlan* pl, int S, const Type* p0, const Type* p1, TC* C, float beta,
+                        gpuStream_t st) {
 #ifdef ROE_HAS_WMMA
     if (pl->algo_idx == -2) {
-        gemm_wmma(pl->kind, pl->B, pl->in, pl->out, S, p0, p1, C, beta, st, bias);
+        gemm_wmma<TC>(pl->kind, pl->B, pl->in, pl->out, S, p0, p1, C, beta, st);
         return;
     }
 #endif
-    gemm_generic(pl->kind, pl->B, pl->in, pl->out, S, p0, p1, C, beta, st, bias);
+    gemm_generic_t<TC>(pl->kind, pl->B, pl->in, pl->out, S, p0, p1, C, beta, st);
 }
 
 static int gemm_heuristics(GemmLane* lane, GemmPlan* pl, ltResult_t* res) {
@@ -132,7 +139,7 @@ static int gemm_heuristics(GemmLane* lane, GemmPlan* pl, ltResult_t* res) {
     ltOp_t ta, tb;
     int m, n, k, lda, ldb, ldc;
     long sa = 0, sb = 0, sc = 0;
-    if (gemm_is_fwd(pl->kind)) {
+    if (pl->kind == GEMM_FWD) {
         ta = LT_OP_T, tb = LT_OP_N, m = pl->out, n = pl->B, k = pl->in, lda = pl->in, ldb = pl->in, ldc = pl->out;
     } else if (pl->kind == GEMM_DX) {
         ta = LT_OP_N, tb = LT_OP_N, m = pl->in, n = pl->B, k = pl->out, lda = pl->in, ldb = pl->out, ldc = pl->in;
@@ -147,15 +154,9 @@ static int gemm_heuristics(GemmLane* lane, GemmPlan* pl, ltResult_t* res) {
     }
     ltDescSet(pl->desc, LT_TRANSA, &ta, sizeof(ta));
     ltDescSet(pl->desc, LT_TRANSB, &tb, sizeof(tb));
-    if (gemm_is_fwd(pl->kind)) {
-        uint32_t epi = LT_EPI_BIAS;
-        int32_t bt = LT_R_32F;
-        ltDescSet(pl->desc, LT_EPILOGUE, &epi, sizeof(epi));
-        ltDescSet(pl->desc, LT_BIAS_TYPE, &bt, sizeof(bt));
-    }
-    ltLayoutCreate(&pl->la, LT_ACT, ta == LT_OP_N ? m : k, ta == LT_OP_N ? k : m, lda);
-    ltLayoutCreate(&pl->lb, LT_ACT, tb == LT_OP_N ? k : n, tb == LT_OP_N ? n : k, ldb);
-    ltLayoutCreate(&pl->lc, pl->kind == GEMM_FWD16 ? LT_ACT : LT_R_32F, m, n, ldc);
+    ltLayoutCreate(&pl->la, LT_TYPE, ta == LT_OP_N ? m : k, ta == LT_OP_N ? k : m, lda);
+    ltLayoutCreate(&pl->lb, LT_TYPE, tb == LT_OP_N ? k : n, tb == LT_OP_N ? n : k, ldb);
+    ltLayoutCreate(&pl->lc, pl->kind == GEMM_DW ? LT_R_32F : LT_TYPE, m, n, ldc);
     if (pl->S > 1) {
         int32_t bc = pl->S;
         int64_t st[3] = {sa, sb, sc};
@@ -175,7 +176,7 @@ static int gemm_heuristics(GemmLane* lane, GemmPlan* pl, ltResult_t* res) {
     return cnt;
 }
 
-static void gemm_launch(GemmLane* lane, GemmPlan* pl, const void* A, const void* Bm, float* C, float beta,
+static void gemm_launch(GemmLane* lane, GemmPlan* pl, const void* A, const void* Bm, void* C, float beta,
                         gpuStream_t st) {
     assert(lane != NULL && lane->lt != NULL && lane->ws != NULL);
     const float one = 1.0f;
@@ -184,21 +185,21 @@ static void gemm_launch(GemmLane* lane, GemmPlan* pl, const void* A, const void*
 }
 
 static float gemm_time(GemmLane* lane, GemmPlan* pl, const void* A, const void* Bm, float* C, int reps,
-                       const act_t* p0 = NULL, const act_t* p1 = NULL) {
+                       const Type* p0 = NULL, const Type* p1 = NULL) {
     gpuEvent_t e0, e1;
     GPU_CHECK(gpuEventCreateTimed(&e0));
     GPU_CHECK(gpuEventCreateTimed(&e1));
     long n = (long)pl->in * pl->out;
     int generic = pl->algo_idx < 0;
-    const float* tb = gemm_is_fwd(pl->kind) ? C : NULL;
-    for (int i = 0; i < 2; i++) {
-        if (generic) gemm_custom(pl, pl->S, p0, p1, C, 0.0f, 0, tb);
-        else gemm_launch(lane, pl, A, Bm, C, 0.0f, 0);
-    }
+    auto launch_one = [&]() {
+        if (!generic) gemm_launch(lane, pl, A, Bm, C, 0.0f, 0);
+        else if (pl->kind != GEMM_DW) gemm_custom(pl, pl->S, p0, p1, (Type*)C, 0.0f, 0);
+        else gemm_custom(pl, pl->S, p0, p1, C, 0.0f, 0);
+    };
+    for (int i = 0; i < 2; i++) launch_one();
     GPU_CHECK(gpuEventRecord(e0, 0));
     for (int i = 0; i < reps; i++) {
-        if (generic) gemm_custom(pl, pl->S, p0, p1, C, 0.0f, 0, tb);
-        else gemm_launch(lane, pl, A, Bm, C, 0.0f, 0);
+        launch_one();
         if (pl->kind == GEMM_DW && pl->S > 1)
             k_reduce_partials<<<(int)((n + 255) / 256), 256, 0, 0>>>(C, C, n, pl->S, 0.0f);
     }
@@ -260,7 +261,7 @@ const char* gemm_device_name() {
     return g_gemm.device;
 }
 
-GemmPlan* gemm_plan(GemmLane* lane, int kind, int B, int in, int out, const act_t* p0, const act_t* p1) {
+GemmPlan* gemm_plan(GemmLane* lane, int kind, int B, int in, int out, const Type* p0, const Type* p1) {
     assert(lane != NULL);
     pthread_mutex_lock(&g_plan_mu);
     for (int i = 0; i < g_gemm.nplans; i++) {
@@ -275,7 +276,7 @@ GemmPlan* gemm_plan(GemmLane* lane, int kind, int B, int in, int out, const act_
     memset(pl, 0, sizeof(*pl));
     pl->kind = kind, pl->B = B, pl->in = in, pl->out = out, pl->lane = lane->lane;
     ltResult_t res[GEMM_MAX_ALGOS];
-    std::string cache_path = roe_cache_dir() + "/gemm_tune_v3.txt";
+    std::string cache_path = roe_cache_dir() + "/gemm_tune_v5.txt";
     int S_cached = 0, a_cached = 0, found = 0;
     if (FILE* f = fopen(cache_path.c_str(), "r")) {
         char line[512];
@@ -303,7 +304,7 @@ GemmPlan* gemm_plan(GemmLane* lane, int kind, int B, int in, int out, const act_
             return pl;
         }
     }
-    long n_out = kind == GEMM_DW ? (long)in * out : (long)B * (gemm_is_fwd(kind) ? out : in);
+    long n_out = kind == GEMM_DW ? (long)in * out : (long)B * (kind == GEMM_FWD ? out : in);
     int Ss[8], nS = 0;
     Ss[nS++] = 1;
     if (kind == GEMM_DW)
@@ -321,8 +322,8 @@ GemmPlan* gemm_plan(GemmLane* lane, int kind, int B, int in, int out, const act_
         if (total_ops > g_gemm.tune_ops_cap) {
             if (g_gemm.tune_ops) GPU_CHECK(gpuFree(g_gemm.tune_ops));
             g_gemm.tune_ops_cap = total_ops;
-            GPU_CHECK(gpuMalloc(&g_gemm.tune_ops, sizeof(act_t) * total_ops));
-            GPU_CHECK(gpuMemset(g_gemm.tune_ops, 0, sizeof(act_t) * total_ops));
+            GPU_CHECK(gpuMalloc(&g_gemm.tune_ops, sizeof(Type) * total_ops));
+            GPU_CHECK(gpuMemset(g_gemm.tune_ops, 0, sizeof(Type) * total_ops));
         }
         p0 = g_gemm.tune_ops;
         p1 = g_gemm.tune_ops + need0;
@@ -335,21 +336,10 @@ GemmPlan* gemm_plan(GemmLane* lane, int kind, int B, int in, int out, const act_
         memset(&trial, 0, sizeof(trial));
         trial.kind = kind, trial.B = B, trial.in = in, trial.out = out, trial.S = Ss[si];
         int n = gemm_heuristics(lane, &trial, res);
-        if (gemm_is_fwd(kind)) {
-            const float* zb = g_gemm.tune_out;
-            ltDescSet(trial.desc, LT_BIAS_PTR, &zb, sizeof(zb));
-        }
         for (int a = 0; a < n; a++) {
             trial.algo = res[a].algo, trial.algo_idx = a;
             float t = gemm_time(lane, &trial, op_a, op_b, g_gemm.tune_out, 10);
             if (t < best) best = t, bestS = Ss[si], bestA = a;
-        }
-        if (kind == GEMM_FWD16) {
-            if (n == 0) {
-                fprintf(stderr, "no BLASLt algorithm for an act_t-output GEMM (%d x %d x %d)\n", B, in, out);
-                exit(1);
-            }
-            continue;
         }
         trial.algo_idx = -1;
         float t = gemm_time(lane, &trial, op_a, op_b, g_gemm.tune_out, 10, p0, p1);
@@ -380,32 +370,19 @@ GemmPlan* gemm_plan(GemmLane* lane, int kind, int B, int in, int out, const act_
     return pl;
 }
 
-void gemm_fwd(GemmLane* lane, const act_t* X, const act_t* W, const float* bias, float* Y, int B, int in, int out,
-              gpuStream_t st) {
+void gemm_fwd(GemmLane* lane, const Type* X, const Type* W, Type* Y, int B, int in, int out, gpuStream_t st) {
     GemmPlan* pl = gemm_plan(lane, GEMM_FWD, B, in, out, X, W);
-    if (pl->algo_idx < 0) {
-        gemm_custom(pl, 1, X, W, Y, 0.0f, st, bias);
-    } else {
-        BLAS_CHECK(ltDescSet(pl->desc, LT_BIAS_PTR, &bias, sizeof(bias)));
-        gemm_launch(lane, pl, W, X, Y, 0.0f, st);
-    }
+    if (pl->algo_idx < 0) gemm_custom(pl, 1, X, W, Y, 0.0f, st);
+    else gemm_launch(lane, pl, W, X, Y, 0.0f, st);
 }
 
-void gemm_fwd16(GemmLane* lane, const act_t* X, const act_t* W, const float* bias, act_t* Y, int B, int in, int out,
-                gpuStream_t st) {
-    GemmPlan* pl = gemm_plan(lane, GEMM_FWD16, B, in, out, X, W);
-    BLAS_CHECK(ltDescSet(pl->desc, LT_BIAS_PTR, &bias, sizeof(bias)));
-    gemm_launch(lane, pl, W, X, (float*)Y, 0.0f, st);
-}
-
-void gemm_dx(GemmLane* lane, const act_t* dY, const act_t* W, float* dX, int B, int in, int out, float beta,
-             gpuStream_t st) {
+void gemm_dx(GemmLane* lane, const Type* dY, const Type* W, Type* dX, int B, int in, int out, gpuStream_t st) {
     GemmPlan* pl = gemm_plan(lane, GEMM_DX, B, in, out, dY, W);
-    if (pl->algo_idx < 0) gemm_custom(pl, 1, dY, W, dX, beta, st);
-    else gemm_launch(lane, pl, W, dY, dX, beta, st);
+    if (pl->algo_idx < 0) gemm_custom(pl, 1, dY, W, dX, 0.0f, st);
+    else gemm_launch(lane, pl, W, dY, dX, 0.0f, st);
 }
 
-void gemm_dw(GemmLane* lane, const act_t* dY, const act_t* X, float* dW, int B, int in, int out, float beta,
+void gemm_dw(GemmLane* lane, const Type* dY, const Type* X, float* dW, int B, int in, int out, float beta,
              gpuStream_t st) {
     GemmPlan* pl = gemm_plan(lane, GEMM_DW, B, in, out, dY, X);
     long n = (long)in * out;

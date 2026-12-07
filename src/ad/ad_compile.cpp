@@ -63,7 +63,7 @@ static std::string join_lines(const std::vector<std::string>& v) {
 }
 
 static const char* buf_ctype(DType dt) {
-    return dt == DType::Act ? "act_t" : dt == DType::I32 ? "int" : dt == DType::U8 ? "unsigned char" : "float";
+    return dt == DType::Type ? "Type" : dt == DType::I32 ? "int" : dt == DType::U8 ? "unsigned char" : "float";
 }
 static inline long row_elems(Shape s) { return s.numel() / s.d[0]; }
 static inline bool is_reduce(Op op) { return op == Op::Sum || op == Op::ReduceMax || op == Op::ArgMax; }
@@ -160,17 +160,17 @@ struct Lowering::State {
             if (act_buf[base] >= 0) return act_buf[k] = act_buf[base];
             const Param& p = gi.params[nb.i[0]];
             if (!opt.allow_unbound && !p.group->dev_wa)
-                fail(nb.site, "parameter group %s has no act_t shadow for its GEMMs", p.group->name.c_str());
-            Buffer b{Buffer::ParamA, base, DType::Act, nb.shape.numel(), (int)nb.i[0]};
+                fail(nb.site, "parameter group %s has no Type shadow for its GEMMs", p.group->name.c_str());
+            Buffer b{Buffer::ParamA, base, DType::Type, nb.shape.numel(), (int)nb.i[0]};
             b.offset = p.group->specs[p.id].offset;
             return act_buf[k] = act_buf[base] = new_buf(b);
         }
-        bool same_bits = nb.dt == DType::Act;
+        bool same_bits = nb.dt == DType::Type;
 #ifdef ROE_FP32
         same_bits = same_bits || nb.dt == DType::F32;
 #endif
         if (same_bits && (nb.op == Op::Input || is_launch_out(nb.op))) return act_buf[k] = mem_buf(base);
-        return act_buf[k] = new_buf({Buffer::Arena, k, DType::Act, N(k).shape.numel(), -1, false, false, true});
+        return act_buf[k] = new_buf({Buffer::Arena, k, DType::Type, N(k).shape.numel(), -1, false, false, true});
     }
 
     void sinks(uint32_t loss, const std::vector<Group*>& train, const std::vector<uint32_t>& grads_of) {
@@ -184,7 +184,7 @@ struct Lowering::State {
         for (uint32_t k : grads_of) {
             const Node& n = N(k);
             if (n.op != Op::Input || n.dt == DType::I32 || n.dt == DType::U8)
-                fail(n.site, "a gradient is asked of something that is not an f32 / act input");
+                fail(n.site, "a gradient is asked of something that is not a float / Type input");
             if (loss != NONE && k <= loss && !(n.flags & NF_NONDIFF)) wrt.push_back(k);
         }
         Adjoints adj = loss != NONE ? backward(gi, loss, wrt) : Adjoints{};
@@ -214,7 +214,9 @@ struct Lowering::State {
         }
         for (const Named& o : gi.outputs) {
             uint32_t v = N(o.node).in[0];
-            L.outputs.push_back({o.name, add_raw(v, {Buffer::Arena, v, N(v).dt, N(v).shape.numel(), -1, true}, false, MAIN)});
+            DType odt = (N(v).op == Op::ExternOut || N(v).op == Op::Input || N(v).dt == DType::I32 || N(v).dt == DType::U8)
+                            ? N(v).dt : DType::F32;
+            L.outputs.push_back({o.name, add_raw(v, {Buffer::Arena, v, odt, N(v).shape.numel(), -1, true}, false, MAIN)});
         }
         for (uint32_t k : gi.stores) {
             const Node& n = N(k);
@@ -248,7 +250,7 @@ struct Lowering::State {
             uint32_t rest = NONE;
             for (uint32_t t : leaves) {
                 Op op = N(t).op;
-                bool can_acc = op == Op::SumRows || op == Op::GemmDx || op == Op::GemmDw || op == Op::Bmm ||
+                bool can_acc = op == Op::SumRows || op == Op::GemmDw || op == Op::Bmm ||
                                op == Op::EmbedGrad || op == Op::ScanRev;
                 bool sole = t == r.value ? (users[t] == 0 && raw_refs[t] == 1) : (users[t] == 1 && raw_refs[t] == 0);
                 if (can_acc && sole) { terms.push_back({t, r.buf, r.part, true}); continue; }
@@ -272,7 +274,8 @@ struct Lowering::State {
         for (const Term& t : terms) {
             Op op = N(t.node).op;
             if (t.launch) dest[t.node] = t.buf;
-            else if (t.rows == NONE && L.bufs[t.buf].terms == 1 && holds[t.node] < 0 && non_leaf(op)) {
+            else if (t.rows == NONE && L.bufs[t.buf].terms == 1 && holds[t.node] < 0 && non_leaf(op) &&
+                     op != Op::Linear && op != Op::GemmDx) {
                 holds[t.node] = t.buf;
                 if (is_launch_out(op)) dest[t.node] = t.buf;
                 else store_reqs.push_back({t.node, t.buf, t.part});
@@ -353,8 +356,8 @@ struct Lowering::State {
         switch (n.op) {
         case Op::Input: case Op::Param: return 0;
         case Op::SumRows: return stage_partial(k, live_main[k] ? MAIN : LOG) + 1;
-        case Op::Linear: case Op::GemmDx: case Op::GemmDw: return stage_gemm_or_bmm(k, n.op == Op::Linear, RegionKind::Gemm) + 1;
-        case Op::Bmm: return stage_gemm_or_bmm(k, false, RegionKind::Bmm) + 1;
+        case Op::Linear: case Op::GemmDx: case Op::GemmDw: return stage_gemm_or_bmm(k, RegionKind::Gemm) + 1;
+        case Op::Bmm: return stage_gemm_or_bmm(k, RegionKind::Bmm) + 1;
         case Op::EmbedGrad: return stage_mem_op(k, RegionKind::Segment, false, "embed_grad: a constant operand") + 1;
         case Op::ExternOut: return stage_extern(n.in[0]) + 1;
         case Op::Scan: case Op::ScanRev: return stage_mem_op(k, RegionKind::Scan, true,
@@ -423,12 +426,11 @@ struct Lowering::State {
         return s;
     }
 
-    int stage_gemm_or_bmm(uint32_t k, bool has_bias, RegionKind kind) {
+    int stage_gemm_or_bmm(uint32_t k, RegionKind kind) {
         Part p = live_main[k] ? MAIN : LOG;
         if (stage[p][k] >= 0) return stage[p][k];
         const Node& n = N(k);
         int s = std::max(ready_act(n.in[0], p), ready_act(n.in[1], p));
-        if (has_bias) s = std::max(s, ready(n.in[2], p));
         finish_region(k, p, n.shape.d[0], s, kind);
         return s;
     }
@@ -509,9 +511,36 @@ struct Lowering::State {
     }
 
     void assign_precision() {
-        for (Buffer& b : L.bufs)
-            if (b.kind == Buffer::Arena)
-                b.dt = b.act ? DType::Act : b.sink ? DType::F32 : b.node == NONE ? b.dt : N(b.node).dt;
+        std::vector<char> extern_f32(L.bufs.size(), 0);
+        for (const Region& rg : regions) {
+            if (rg.kind != RegionKind::Extern) continue;
+            const ExternCall& call = gi.externs[N(rg.node).i[0]];
+            for (size_t j = 0; j < call.inputs.size(); j++)
+                if (!((call.op.act_mask >> j) & 1u)) {
+                    int bi = holds[call.inputs[j]];
+                    if (bi >= 0 && (size_t)bi < extern_f32.size()) extern_f32[bi] = 1;
+                }
+        }
+        for (size_t bi = 0; bi < L.bufs.size(); bi++) {
+            Buffer& b = L.bufs[bi];
+            if (b.kind != Buffer::Arena) continue;
+            if (b.act) b.dt = DType::Type;
+            else if (b.sink) b.dt = DType::F32;
+            else if (b.node != NONE) {
+                const Node& n = N(b.node);
+                if (n.op == Op::Linear || n.op == Op::GemmDx) {
+                    if (extern_f32[bi])
+                        fail(n.site, "extern op reads Linear/GemmDx as f32; set its act_mask bit to read Type");
+                    b.dt = DType::Type;
+                } else if (n.op == Op::ExternOut || n.dt == DType::I32 || n.dt == DType::U8) {
+                    b.dt = n.dt;
+                } else if (b.result || extern_f32[bi]) {
+                    b.dt = DType::F32;
+                } else {
+                    b.dt = DType::Type;
+                }
+            }
+        }
         for (int bi : L.log_bufs) L.bufs[bi].dt = DType::F32;
     }
 
@@ -664,16 +693,16 @@ void plan_buffers(Lowering& L, const std::vector<LaunchUse>& use) {
 std::string rtc_prelude() {
     std::string s = "typedef unsigned int u32;\n#define AD_NONE 0x7fffffff\n";
 #ifdef ROE_FP32
-    s += "typedef float act_t;\n"
-         "__device__ __forceinline__ float act2f(act_t x) { return x; }\n"
-         "__device__ __forceinline__ act_t f2act(float x) { return x; }\n";
+    s += "typedef float Type;\n"
+         "__device__ __forceinline__ float type2f(Type x) { return x; }\n"
+         "__device__ __forceinline__ Type f2type(float x) { return x; }\n";
 #else
-    s += "typedef unsigned short act_t;\n"
-         "__device__ __forceinline__ float act2f(act_t x) { return __uint_as_float((u32)x << 16); }\n"
-         "__device__ __forceinline__ act_t f2act(float f) {\n"
+    s += "typedef unsigned short Type;\n"
+         "__device__ __forceinline__ float type2f(Type x) { return __uint_as_float((u32)x << 16); }\n"
+         "__device__ __forceinline__ Type f2type(float f) {\n"
          "    u32 u = __float_as_uint(f);\n"
-         "    if ((u & 0x7fffffffu) > 0x7f800000u) return (act_t)((u >> 16) | 0x40);\n"
-         "    return (act_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);\n"
+         "    if ((u & 0x7fffffffu) > 0x7f800000u) return (Type)((u >> 16) | 0x40);\n"
+         "    return (Type)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);\n"
          "}\n";
 #endif
     s += R"(#ifdef __CUDACC__
@@ -1044,7 +1073,7 @@ struct RowGen {
         DType dt = L.bufs[b].dt;
         return emit_f(off.lvl, dt == DType::I32, true, 1, [&] {
             std::string p = bufp(b, false) + "[" + ix_str(off) + "]";
-            return dt == DType::Act ? "act2f(" + p + ")" : dt == DType::U8 ? "(float)" + p : p;
+            return dt == DType::Type ? "type2f(" + p + ")" : dt == DType::U8 ? "(float)" + p : p;
         });
     }
 
@@ -1514,7 +1543,7 @@ struct RowGen {
                     DType dt = L.bufs[st.buf].dt;
                     std::string p = bufp(st.buf, true) + strf("[%s * %ld + e]", st.rows != NONE ? ("(long)" + rv.e).c_str() : "r", n);
                     if (st.acc) bufp(st.buf, false);
-                    std::string x = dt == DType::Act ? "f2act(" + v.e + ")" : dt == DType::I32 ? "(int)" + v.e : v.e;
+                    std::string x = dt == DType::Type ? "f2type(" + v.e + ")" : dt == DType::I32 ? "(int)" + v.e : v.e;
                     assert(!st.acc || dt == DType::F32);
                     code[1].push_back(strf("%s%s %s %s;", cond, p.c_str(), st.acc ? "+=" : "=", x.c_str()));
                 }
@@ -1658,7 +1687,7 @@ static Kernel fold_kernel(Lowering& L, const Region& g) {
     std::set<int> dst;
     for (const PartialSet& ps : g.partials) dst.insert(ps.buf);
     add_karg(k, g.part_buf, false);
-    for (int d : dst) { assert(L.bufs[d].dt == DType::F32); add_karg(k, d, true); }
+    for (int d : dst) add_karg(k, d, true);
     std::string body;
     if (TOT <= 8) {
         int cpow = 1;
@@ -1680,7 +1709,10 @@ static Kernel fold_kernel(Lowering& L, const Region& g) {
         k.grid = (int)((TOT + CW - 1) / CW);
     }
     for (const PartialSet& ps : g.partials) {
-        body += strf("if (c >= %ld && c < %ld) b%d[c - %ld] %s v;\n", ps.col0, ps.col0 + ps.cols, ps.buf, ps.col0, ps.acc ? "+=" : "=");
+        assert(!ps.acc || L.bufs[ps.buf].dt == DType::F32);
+        const char* rhs = L.bufs[ps.buf].dt == DType::Type ? "f2type(v)" : "v";
+        body += strf("if (c >= %ld && c < %ld) b%d[c - %ld] %s %s;\n", ps.col0, ps.col0 + ps.cols, ps.buf, ps.col0,
+                     ps.acc ? "+=" : "=", rhs);
         if (ps.acc) k.use.reads.push_back(ps.buf);
     }
     k.body = body + "}\n";
@@ -1693,16 +1725,15 @@ static Kernel gemm_kernel(Lowering::State& S, const Region& g) {
     k.beta = g.acc ? 1.0f : 0.0f;
     int p0 = S.act_operand(n.in[0]), p1 = S.act_operand(n.in[1]), out = S.dest[g.node];
     Shape a = S.N(n.in[0]).shape, b = S.N(n.in[1]).shape;
-    if (n.op == Op::Linear) k.gemm = n.dt == DType::Act ? GEMM_OP_FWD16 : GEMM_OP_FWD, k.gin = b.d[1], k.gout = b.d[0];
+    if (n.op == Op::Linear) k.gemm = GEMM_OP_FWD, k.gin = b.d[1], k.gout = b.d[0];
     else if (n.op == Op::GemmDx) k.gemm = GEMM_OP_DX, k.gin = b.d[1], k.gout = b.d[0];
     else k.gemm = GEMM_OP_DW, k.gin = b[-1], k.gout = a[-1];
     k.gB = (int)(a.numel() / a[-1]);
     assert(!g.acc || S.L.bufs[out].dt == DType::F32);
-    assert(k.gemm != GEMM_OP_FWD || S.L.bufs[out].dt == DType::F32);
+    assert(k.gemm == GEMM_OP_DW ? S.L.bufs[out].dt == DType::F32 : (S.L.bufs[out].dt == DType::Type && !g.acc));
     k.args = {p0, p1, out}, k.written = {0, 0, 1}, k.use.reads = {p0, p1}, k.use.writes = {out};
     if (g.acc) k.use.reads.push_back(out);
-    if (n.op == Op::Linear) { int bias = S.mem_buf(n.in[2]); k.args.push_back(bias), k.written.push_back(0), k.use.reads.push_back(bias); }
-    const char* kinds[] = {"fwd", "dx", "dw", "fwd16"};
+    const char* kinds[] = {"fwd", "dx", "dw"};
     k.about = strf("%sgemm %s stage %d %%%u B %d in %d out %d b%d %s b%d -> b%d%s", g.part == LOG ? "log " : "", kinds[k.gemm],
                    g.stage, g.node, k.gB, k.gin, k.gout, p0, n.op == Op::Linear ? "x" : "*", p1, out, g.acc ? " (+=)" : "");
     return k;
@@ -1720,10 +1751,10 @@ static Kernel scan_kernel(Lowering::State& S, const Region& g) {
     Kernel k;
     auto ld = [&](uint32_t node, const std::string& i) {
         int b = add_karg(k, S.mem_buf(node), false);
-        return S.L.bufs[b].dt == DType::Act ? strf("act2f(b%d[%s])", b, i.c_str()) : strf("b%d[%s]", b, i.c_str());
+        return S.L.bufs[b].dt == DType::Type ? strf("type2f(b%d[%s])", b, i.c_str()) : strf("b%d[%s]", b, i.c_str());
     };
     int out = add_karg(k, S.dest[g.node], true);
-    assert(S.L.bufs[out].dt == DType::F32);
+    assert(!g.acc || S.L.bufs[out].dt == DType::F32);
     if (g.acc) k.use.reads.push_back(out);
     std::string st = strf("b%d[i] %s", out, g.acc ? "+=" : "=");
     int env = add_karg(k, S.mem_buf(q.env.id_), false), dn = add_karg(k, S.mem_buf(q.done.id_), false),
@@ -1736,10 +1767,11 @@ static Kernel scan_kernel(Lowering::State& S, const Region& g) {
     std::string a = fwd ? ld(n.in[0], "i") : "", bb = fwd ? ld(n.in[1], "i") : "";
     std::string m = fwd ? "" : strf("const float m = t + 1 < %ld && !%s ? %s : 0.f;\n", T, ended("row").c_str(), ld(n.in[0], strf("i + %ld", E * W)).c_str());
     std::string dy = fwd ? "" : ld(n.in[1], "i"), state = fwd ? "h" : "lam";
+    std::string sv = S.L.bufs[out].dt == DType::Type ? "f2type(" + state + ")" : state;
     auto step_body = [&](const std::string& hdr) {
         return hdr + row +
                (fwd ? cut("h = 0.f;\n") + "h = " + a + " * h + " + bb + ";\n" : m + "lam = " + dy + " + m * lam;\n") +
-               st + " " + state + ";\n}\n";
+               st + " " + sv + ";\n}\n";
     };
     long C = 1;
     while (C < 16 && T / (2 * C) >= 8 && (E * W * C + kBlock - 1) / kBlock < 2L * std::max(S.opt.cus, 1)) C *= 2;
@@ -1806,7 +1838,7 @@ static BmmSetup bmm_setup(Lowering::State& S, const Region& g, Kernel& k) {
     bs.M = bs.od[2], bs.N = bs.od[3], bs.K = bs.ta ? bs.ad[2] : bs.ad[3];
     bs.a = add_karg(k, S.act_operand(n.in[0]), false), bs.b = add_karg(k, S.act_operand(n.in[1]), false);
     bs.out = add_karg(k, S.dest[g.node], true);
-    assert(S.L.bufs[bs.out].dt == DType::F32);
+    assert(!g.acc || S.L.bufs[bs.out].dt == DType::F32);
     if (g.acc) k.use.reads.push_back(bs.out);
     return bs;
 }
@@ -1831,7 +1863,7 @@ static Kernel bmm_kernel(Lowering::State& S, const Region& g) {
              (row_warp ? strf("const int i = tid + u * 256, %s = i >> 4, kk = i & 15;\n", rc)
                        : strf("const int i = tid + u * 256, kk = i / %d, %s = i %% %d;\n", BT, rc, BT));
         std::string idx = bmm_idx((side == 'a') != trans, gc, "gk", ldim);
-        s += strf("const long %s = %s + %s, gk = k0 + kk;\ns%c[kk][%s] = %s < %ld && gk < %ld ? act2f(b%d[%s + %s]) : 0.f;\n}\n",
+        s += strf("const long %s = %s + %s, gk = k0 + kk;\ns%c[kk][%s] = %s < %ld && gk < %ld ? type2f(b%d[%s + %s]) : 0.f;\n}\n",
                   gc, base, rc, side, rc, gc, b0, b1, buf, off, idx.c_str());
     };
     load_tile('a', !bs.ta, bs.ta, bs.ad[3], bs.M, bs.K, bs.a, "ao");
@@ -1842,8 +1874,9 @@ static Kernel bmm_kernel(Lowering::State& S, const Region& g) {
               "#pragma unroll\nfor (int i = 0; i < %d; i++)\n#pragma unroll\nfor (int j = 0; j < %d; j++) acc[i][j] += av[i] * bv[j];\n"
               "}\n__syncthreads();\n}\n#pragma unroll\nfor (int i = 0; i < %d; i++) {\nconst long gm = m0 + ty + i * 16;\nif (gm < %ld) {\n"
               "#pragma unroll\nfor (int j = 0; j < %d; j++) {\nconst long gn = n0 + tx + j * 16;\n"
-              "if (gn < %ld) b%d[co + gm * %ld + gn] %s acc[i][j];\n}\n}\n}\n",
-              R, R, R, R, R, R, R, bs.M, R, bs.N, bs.out, bs.N, g.acc ? "+=" : "=");
+              "if (gn < %ld) b%d[co + gm * %ld + gn] %s %s;\n}\n}\n}\n",
+              R, R, R, R, R, R, R, bs.M, R, bs.N, bs.out, bs.N, g.acc ? "+=" : "=",
+              S.L.bufs[bs.out].dt == DType::Type ? "f2type(acc[i][j])" : "acc[i][j]");
     k.body = s, k.grid = (int)((long)bs.od[0] * bs.od[1] * TM * TN);
     k.about = bs.about_str(g, "") + strf("%d -> b%d%s", k.grid, bs.out, g.acc ? " (+=)" : "");
     return k;
@@ -1862,14 +1895,15 @@ static Kernel bmm_wmma_kernel(Lowering::State& S, const Region& g) {
                     bs.batch_hdr("t", TM, TN) +
                     strf("const long gm = tm * 16 + r, gn = tn * 16 + r;\nf32x8 acc = {};\nfor (long k0 = 0; k0 < %ld; k0 += 16) {\n"
                          "u16x16 av, bv;\n#pragma unroll\nfor (int j = 0; j < 16; j++) {\nconst long gk = k0 + j;\n"
-                         "av[j] = gm < %ld && gk < %ld ? b%d[ao + %s] : (act_t)0;\n"
-                         "bv[j] = gn < %ld && gk < %ld ? b%d[bo + %s] : (act_t)0;\n}\n"
+                         "av[j] = gm < %ld && gk < %ld ? b%d[ao + %s] : (Type)0;\n"
+                         "bv[j] = gn < %ld && gk < %ld ? b%d[bo + %s] : (Type)0;\n}\n"
                          "acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(bf16x16, av), "
                          "__builtin_bit_cast(bf16x16, bv), acc);\n}\n#pragma unroll\nfor (int i = 0; i < 8; i++) {\n"
-                         "const long om = tm * 16 + 2 * i + (lane >> 4);\nif (om < %ld && gn < %ld) b%d[co + om * %ld + gn] %s acc[i];\n}\n",
+                         "const long om = tm * 16 + 2 * i + (lane >> 4);\nif (om < %ld && gn < %ld) b%d[co + om * %ld + gn] %s %s;\n}\n",
                          bs.K, bs.M, bs.K, bs.a, bmm_idx(!bs.ta, "gm", "gk", bs.ad[3]).c_str(),
                          bs.N, bs.K, bs.b, bmm_idx(bs.tb, "gn", "gk", bs.bd[3]).c_str(),
-                         bs.M, bs.N, bs.out, bs.N, g.acc ? "+=" : "=");
+                         bs.M, bs.N, bs.out, bs.N, g.acc ? "+=" : "=",
+                         S.L.bufs[bs.out].dt == DType::Type ? "f2type(acc[i])" : "acc[i]");
     k.body = s, k.grid = (int)((tiles + 7) / 8);
     k.about = bs.about_str(g, " wmma") + strf("%d -> b%d%s", k.grid, bs.out, g.acc ? " (+=)" : "");
     return k;
@@ -1883,9 +1917,10 @@ static Kernel segment_kernel(Lowering::State& S, const Region& g) {
     k.grid = (int)N;
     int dy = add_karg(k, S.mem_buf(n.in[0]), false), ids = add_karg(k, S.mem_buf(n.in[1]), false), out = add_karg(k, S.dest[g.node], true);
     if (S.L.bufs[ids].dt != DType::I32) fail(n.site, "embed_grad: ids must be i32");
-    assert(S.L.bufs[out].dt == DType::F32);
+    assert(!g.acc || S.L.bufs[out].dt == DType::F32);
     if (g.acc) k.use.reads.push_back(out);
-    std::string ld = S.L.bufs[dy].dt == DType::Act ? strf("act2f(b%d[rr * %ld + c])", dy, W) : strf("b%d[rr * %ld + c]", dy, W);
+    std::string ld = S.L.bufs[dy].dt == DType::Type ? strf("type2f(b%d[rr * %ld + c])", dy, W) : strf("b%d[rr * %ld + c]", dy, W);
+    const char* sv = S.L.bufs[out].dt == DType::Type ? "f2type(acc[j])" : "acc[j]";
     k.body = strf("const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;\nconst long id = blockIdx.x;\n"
                   "__shared__ int rows[%d], wsum[8];\nfloat acc[%ld];\n#pragma unroll\nfor (int j = 0; j < %ld; j++) acc[j] = 0.f;\n"
                   "for (long t0 = 0; t0 < %ld; t0 += %d) {\nconst long r = t0 + tid;\n"
@@ -1897,8 +1932,8 @@ static Kernel segment_kernel(Lowering::State& S, const Region& g) {
                   "for (int q = 0; q < cnt; q++) {\nconst long rr = rows[q];\n#pragma unroll\nfor (int j = 0; j < %ld; j++) {\n"
                   "const long c = tid + j * %d;\nif (c < %ld) acc[j] += %s;\n}\n}\n__syncthreads();\n}\n"
                   "#pragma unroll\nfor (int j = 0; j < %ld; j++) {\nconst long c = tid + j * %d;\n"
-                  "if (c < %ld) b%d[id * %ld + c] %s acc[j];\n}\n",
-                  kBlock, CW, CW, R, kBlock, R, ids, CW, kBlock, W, ld.c_str(), CW, kBlock, W, out, W, g.acc ? "+=" : "=");
+                  "if (c < %ld) b%d[id * %ld + c] %s %s;\n}\n",
+                  kBlock, CW, CW, R, kBlock, R, ids, CW, kBlock, W, ld.c_str(), CW, kBlock, W, out, W, g.acc ? "+=" : "=", sv);
     k.about = strf("%ssegment stage %d %%%u rows %ld -> [%ld, %ld] -> b%d%s", g.part == LOG ? "log " : "", g.stage, g.node, R, N, W,
                    out, g.acc ? " (+=)" : "");
     return k;
@@ -2032,7 +2067,7 @@ CompiledPlan compile_plan(Graph& g, Tensor loss, const std::vector<Group*>& trai
     const char* kinds[] = {"arena", "input", "param", "grad", "param_act"};
     for (size_t b = 0; b < L.bufs.size(); b++) {
         const Buffer& x = L.bufs[b];
-        const char* dts = x.dt == DType::Act ? "act" : x.dt == DType::I32 ? "i32" : x.dt == DType::U8 ? "u8" : "f32";
+        const char* dts = x.dt == DType::Type ? "type" : x.dt == DType::I32 ? "i32" : x.dt == DType::U8 ? "u8" : "f32";
         s += strf("  b%zu %s %s%s %ld elems", b, kinds[x.kind], dts, x.result ? " result" : x.sink ? " sink" : "", x.elems);
         if (x.node != NONE) s += strf(" %%%u", x.node);
         if (x.kind == Buffer::Arena) s += strf(" @%ld live [%d, %d]", x.offset, x.first, x.last);

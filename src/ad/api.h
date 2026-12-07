@@ -21,7 +21,7 @@ struct ProgramImpl;
 struct Access;
 }  // namespace detail
 
-enum class DType : uint8_t { F32, Act, I32, U8 };
+enum class DType : uint8_t { Type, F32, I32, U8 };
 
 struct Error : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -148,7 +148,7 @@ struct ExternOp {
     std::function<std::vector<Tensor>(const std::vector<Tensor>& in, const std::vector<Tensor>& out,
                                       const std::vector<Tensor>& dout)>
         vjp;
-    uint32_t act_mask = 0;                  // bit j: pass input j as act_t (ParamA for parameters)
+    uint32_t act_mask = 0;                  // bit j: pass input j as Type (ParamA for parameters)
     std::map<std::string, int64_t> consts;  // emitted as constexpr long constants in the op's namespace
     Site site{nullptr, 0};                  // optional #line origin for device code diagnostics
     long scratch_bytes = 0;                 // optional temporary arena scratch for launch
@@ -224,7 +224,7 @@ struct Linear : Module {
     int in_dim = 0, out_dim = 0;
     Linear(Module* parent, const std::string& name, int in, int out, Role role = Role::Matrix,
            Init init = {}, LrMult lr = LrMult::One, Init bias = {Init::Zeros}, int splits = 1, int align = 8);
-    Tensor operator()(Tensor x, DType out = DType::F32, Site s = AD_SITE) const;
+    Tensor operator()(Tensor x, Site s = AD_SITE) const;
 };
 
 struct Mlp : Module {

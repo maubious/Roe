@@ -38,7 +38,7 @@ static void gpu_alloc_zero(void** dst, size_t bytes) {
 static void model_validate_config(Model* m, const EnvPlugin* ep, const Config* c, PqnDims* d,
                                   const char** encoder_out, const char** decoder_out) {
     m->D = ep->obs_size, m->A = ep->num_actions, m->obs_raw = ep->obs_raw;
-    m->obs_row_bytes = ep->obs_raw ? ep->obs_size : (int)(sizeof(act_t) * ep->obs_size);
+    m->obs_row_bytes = ep->obs_raw ? ep->obs_size : (int)(sizeof(Type) * ep->obs_size);
     m->action_dim = ep->action_dim, m->mask_bytes = ep->mask_bytes;
     m->bins = {cfg_int(c, "model.num_bins"), cfg_float(c, "model.symlog_range")};
     m->sigma_ratio = cfg_float(c, "model.hl_sigma_ratio");
@@ -189,7 +189,7 @@ void model_destroy(Model* m) {
 
 void model_snapshot(Model* m, gpuStream_t st) {
     GPU_CHECK(gpuMemcpyAsync(m->snap_net.ps.w, m->net.ps.w, sizeof(float) * m->net.ps.n, gpuMemcpyDeviceToDevice, st));
-    GPU_CHECK(gpuMemcpyAsync(m->snap_net.ps.wa, m->net.ps.wa, sizeof(act_t) * m->net.ps.n, gpuMemcpyDeviceToDevice, st));
+    GPU_CHECK(gpuMemcpyAsync(m->snap_net.ps.wa, m->net.ps.wa, sizeof(Type) * m->net.ps.n, gpuMemcpyDeviceToDevice, st));
     if (m->bn_run)
         GPU_CHECK(gpuMemcpyAsync(m->snap_bn_run, m->bn_run, sizeof(float) * 2 * m->D, gpuMemcpyDeviceToDevice, st));
 }
@@ -258,7 +258,7 @@ void pinned_vec_create(PinnedVec* pv, const EnvPlugin* ep, const Config* cfg, in
     memset(pv, 0, sizeof(*pv));
     int D = ep->obs_size;
     if (!ep->obs_raw) pv->obs = (float*)malloc(sizeof(float) * (long)num_envs * D);
-    size_t row_bytes = ep->obs_raw ? (size_t)D : sizeof(act_t) * (size_t)D;
+    size_t row_bytes = ep->obs_raw ? (size_t)D : sizeof(Type) * (size_t)D;
     GPU_CHECK(gpuHostAlloc(&pv->obs_act, row_bytes * (size_t)num_envs));
     GPU_CHECK(gpuHostAlloc((void**)&pv->actions, sizeof(int) * (long)num_envs * ep->action_dim));
     if (ep->mask_bytes > 0) GPU_CHECK(gpuHostAlloc((void**)&pv->mask, (size_t)num_envs * ep->mask_bytes));
@@ -290,7 +290,7 @@ void policy_runner_create(PolicyRunner* r, const Model* m, const PqnModel& pm, c
     r->obs_clip = obs_clip, r->B = B, r->st = st;
     r->qp = qprog_create(m, pm, bn, B, B, lane, st, ad::Graph::SeqLayout::Step, diag);
     if (!m->obs_raw) {
-        GPU_CHECK(gpuMalloc(&r->raw_act, sizeof(act_t) * (long)B * m->D));
+        GPU_CHECK(gpuMalloc(&r->raw_act, sizeof(Type) * (long)B * m->D));
         GPU_CHECK(gpuMalloc(&r->raw_f32, sizeof(float) * (long)B * m->D));
     }
     GPU_CHECK(gpuMalloc(&r->obs, (size_t)B * m->obs_row_bytes));
@@ -328,12 +328,12 @@ const float* policy_runner_q(PolicyRunner* r, const void* host_obs, int rows, bo
         stage_pad_h2d(r->obs, host_obs, (size_t)r->model->obs_row_bytes, rows, r->B, r->st);
     } else if (from_f32) {
         stage_pad_h2d(r->raw_f32, host_obs, sizeof(float) * (size_t)D, rows, r->B, r->st);
-        obsnorm_apply(r->norm, r->normalize_obs, r->obs_clip, r->raw_f32, (act_t*)r->obs, r->B, 0, r->st);
+        obsnorm_apply(r->norm, r->normalize_obs, r->obs_clip, r->raw_f32, (Type*)r->obs, r->B, 0, r->st);
     } else if (r->normalize_obs) {
-        stage_pad_h2d(r->raw_act, host_obs, sizeof(act_t) * (size_t)D, rows, r->B, r->st);
-        obsnorm_apply(r->norm, 1, r->obs_clip, r->raw_act, (act_t*)r->obs, r->B, 0, r->st);
+        stage_pad_h2d(r->raw_act, host_obs, sizeof(Type) * (size_t)D, rows, r->B, r->st);
+        obsnorm_apply(r->norm, 1, r->obs_clip, r->raw_act, (Type*)r->obs, r->B, 0, r->st);
     } else {
-        GPU_CHECK(gpuMemcpyAsync(r->obs, host_obs, sizeof(act_t) * (long)rows * D, gpuMemcpyHostToDevice, r->st));
+        GPU_CHECK(gpuMemcpyAsync(r->obs, host_obs, sizeof(Type) * (long)rows * D, gpuMemcpyHostToDevice, r->st));
     }
     if (r->mask_dev) {
         assert(host_mask != NULL);

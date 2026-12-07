@@ -69,7 +69,7 @@ const float* qprog_run(const QProgram* qp, const void* obs, gpuStream_t st, cons
 struct PinnedVec {
     VecEnv vec;
     float* obs;
-    void* obs_act;         // act_t* when !obs_raw, uint8_t* when obs_raw
+    void* obs_act;         // Type* when !obs_raw, uint8_t* when obs_raw
     int* actions;          // [num_envs * action_dim]
     unsigned char* mask;   // [num_envs * mask_bytes] (NULL when mask_bytes == 0)
     float* rewards;
@@ -91,7 +91,7 @@ struct PolicyRunner {
     int B;
     gpuStream_t st;
     QProgram* qp;
-    act_t* raw_act;
+    Type* raw_act;
     float* raw_f32;
     unsigned char* obs;
     unsigned char* mask_dev;
